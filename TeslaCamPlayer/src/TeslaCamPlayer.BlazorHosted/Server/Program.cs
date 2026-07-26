@@ -24,6 +24,8 @@ builder.Services.AddSingleton<IExportService, ExportService>();
 builder.Services.AddSingleton<IFfmpegCapabilities, FfmpegCapabilitiesService>();
 builder.Services.AddSingleton<ISeiParserService, SeiParserService>();
 builder.Services.AddTransient<IMp4TimingService, Mp4TimingService>();
+builder.Services.AddMemoryCache(options => options.SizeLimit = 64);
+builder.Services.AddSingleton<IMinimapRouteService, MinimapRouteService>();
 builder.Services.AddHostedService<ExportCleanupService>();
 
 // Encrypted TeslaCam clip decryption (Tesla dashcam account auth + on-demand decrypt).

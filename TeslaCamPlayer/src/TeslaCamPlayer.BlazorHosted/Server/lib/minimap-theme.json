@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "tileJsonUrl": "https://tiles.openfreemap.org/planet",
+  "glyphsUrl": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+  "virtualZoom": 15,
+  "disc": {
+    "background": "rgba(16,20,24,0.55)",
+    "maskOpaqueRadius": 0.88,
+    "ringColor": "rgba(255,255,255,0.35)",
+    "diameterCss": "clamp(172px, 16vw, 215px)",
+    "exportHeightRatio": 0.2,
+    "exportMinimumPixels": 120,
+    "exportMaximumPixels": 432
+  },
+  "roads": {
+    "majorColor": "#ffffff",
+    "majorOpacity": 0.3,
+    "minorColor": "#ffffff",
+    "minorOpacity": 0.1
+  },
+  "route": {
+    "accentColor": "#37cfee",
+    "widthAt215Pixels": 5,
+    "historySeconds": 8,
+    "historyMaximumOpacity": 0.72
+  },
+  "labels": {
+    "fontSizePixels": 9.5,
+    "color": "rgba(255,255,255,0.9)",
+    "haloColor": "#14181c",
+    "haloWidthPixels": 1.8,
+    "maximumCrossStreets": 3,
+    "anchorMaximumRadius": 0.82
+  },
+  "vehicle": {
+    "widthPixels": 24,
+    "heightPixels": 30
+  },
+  "smoothing": {
+    "centerMilliseconds": 180,
+    "bearingMilliseconds": 300,
+    "freezeBearingBelowMetresPerSecond": 1,
+    "streetHysteresisMilliseconds": 750
+  }
+}

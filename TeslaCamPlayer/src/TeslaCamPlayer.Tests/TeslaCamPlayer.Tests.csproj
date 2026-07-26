@@ -15,6 +15,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\TeslaCamPlayer.BlazorHosted\Client\TeslaCamPlayer.BlazorHosted.Client.csproj" />
+        <ProjectReference Include="..\TeslaCamPlayer.BlazorHosted\Server\TeslaCamPlayer.BlazorHosted.Server.csproj" />
         <ProjectReference Include="..\TeslaCamPlayer.BlazorHosted\Shared\TeslaCamPlayer.BlazorHosted.Shared.csproj" />
     </ItemGroup>
 

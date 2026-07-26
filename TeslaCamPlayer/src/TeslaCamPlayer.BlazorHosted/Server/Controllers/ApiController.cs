@@ -28,6 +28,7 @@ public class ApiController : ControllerBase
     private readonly IClipDecryptionService _clipDecryptionService;
     private readonly ISeiParserService _seiParser;
     private readonly IMp4TimingService _mp4Timing;
+    private readonly IMinimapRouteService _minimapRouteService;
     private readonly IUpdateCheckService _updateCheckService;
 
     public ApiController(
@@ -39,6 +40,7 @@ public class ApiController : ControllerBase
         IClipDecryptionService clipDecryptionService,
         ISeiParserService seiParser,
         IMp4TimingService mp4Timing,
+        IMinimapRouteService minimapRouteService,
         IUpdateCheckService updateCheckService)
     {
         _settingsProvider = settingsProvider;
@@ -49,6 +51,7 @@ public class ApiController : ControllerBase
         _clipDecryptionService = clipDecryptionService;
         _seiParser = seiParser;
         _mp4Timing = mp4Timing;
+        _minimapRouteService = minimapRouteService;
         _updateCheckService = updateCheckService;
     }
 
@@ -251,6 +254,102 @@ public class ApiController : ControllerBase
         }
         sb.Append("]}");
         return Content(sb.ToString(), "application/json");
+    }
+
+    [HttpGet]
+    public async Task<IActionResult> MinimapRoute(
+        string clipDirectoryPath,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(clipDirectoryPath))
+            return BadRequest("Missing clip directory path");
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(HttpUtility.UrlDecode(clipDirectoryPath));
+        }
+        catch
+        {
+            return BadRequest("Invalid path");
+        }
+
+        if (!TryGetRootFullPath(out var rootFullPath) ||
+            !MinimapRoutePathPolicy.IsAllowed(
+                rootFullPath,
+                fullPath,
+                _clipDecryptionService.IsCachePath))
+        {
+            return BadRequest("Invalid path");
+        }
+
+        var clips = await _clipsService.GetClipsAsync();
+        var clip = clips.FirstOrDefault(candidate =>
+            PathsEqual(candidate.DirectoryPath, fullPath));
+        if (clip == null)
+            return NotFound();
+
+        if (clip.IsEncrypted)
+        {
+            var prepared = await _clipsService.PrepareEncryptedEventAsync(fullPath, cancellationToken);
+            if (prepared == null)
+                return NotFound();
+
+            clip = new Clip(prepared.Type, prepared.Segments)
+            {
+                DirectoryPath = fullPath,
+                Event = clip.Event,
+                ThumbnailUrl = prepared.ThumbnailUrl
+            };
+        }
+
+        var frontPathsAreAllowed = clip.Segments
+            .Select(segment => segment.CameraFront?.FilePath)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .All(path => MinimapRoutePathPolicy.IsAllowed(
+                rootFullPath,
+                path,
+                _clipDecryptionService.IsCachePath));
+        if (!frontPathsAreAllowed)
+            return BadRequest("Invalid front camera path");
+
+        return Ok(await _minimapRouteService.BuildRouteAsync(clip, cancellationToken));
+    }
+
+    private static bool PathsEqual(string firstPath, string secondPath)
+    {
+        if (string.IsNullOrWhiteSpace(firstPath) || string.IsNullOrWhiteSpace(secondPath))
+            return false;
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(firstPath),
+                Path.GetFullPath(secondPath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [HttpGet]
+    public IActionResult MinimapTheme()
+    {
+        const string etag = "\"minimap-theme-v1\"";
+        Response.Headers.CacheControl = "public,max-age=86400,immutable";
+        Response.Headers.ETag = etag;
+        if (Request.Headers.IfNoneMatch.Any(value =>
+                string.Equals(value, etag, StringComparison.Ordinal)))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        var themePath = Path.Combine(AppContext.BaseDirectory, "lib", "minimap-theme.json");
+        return System.IO.File.Exists(themePath)
+            ? PhysicalFile(themePath, "application/json")
+            : NotFound();
     }
 
     [HttpGet("{path}.png")]
