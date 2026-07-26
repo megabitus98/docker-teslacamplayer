@@ -31,32 +31,27 @@ public class HudRendererService : IHudRendererService
 
     public async Task<string> RenderHudFramesToDirectoryAsync(
         List<SeiMetadata> seiMessages,
-        string outputDirectory,
-        int width,
-        int height,
-        double frameRate,
-        bool useMph,
-        string locationStreetCity,
-        double? fallbackLat,
-        double? fallbackLon,
-        bool renderLocationOverlay,
+        HudRenderRequest request,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(request);
+
         // Allow rendering if location data is provided (and requested), even without SEI messages
-        bool hasLocationData = renderLocationOverlay &&
-                               (!string.IsNullOrWhiteSpace(locationStreetCity) ||
-                                (fallbackLat.HasValue && fallbackLon.HasValue));
+        bool hasLocationData = request.RenderLocationOverlay &&
+                               (!string.IsNullOrWhiteSpace(request.LocationStreetCity) ||
+                                (request.FallbackLatitude.HasValue && request.FallbackLongitude.HasValue));
 
         Log.Information(
-            "[LOCATION DEBUG] HudRendererService.RenderHudFramesToDirectoryAsync called: seiMessages={SeiCount}, locationStreetCity={StreetCity}, fallbackLat={Lat}, fallbackLon={Lon}, renderLocationOverlay={RenderLocationOverlay}, hasLocationData={HasLocationData}",
+            "[LOCATION DEBUG] HudRendererService.RenderHudFramesToDirectoryAsync called: seiMessages={SeiCount}, locationStreetCity={StreetCity}, fallbackLat={Lat}, fallbackLon={Lon}, renderLocationOverlay={RenderLocationOverlay}, renderMinimap={RenderMinimap}, hasLocationData={HasLocationData}",
             seiMessages?.Count ?? 0,
-            locationStreetCity ?? "(null)",
-            fallbackLat?.ToString() ?? "(null)",
-            fallbackLon?.ToString() ?? "(null)",
-            renderLocationOverlay,
+            request.LocationStreetCity ?? "(null)",
+            request.FallbackLatitude?.ToString() ?? "(null)",
+            request.FallbackLongitude?.ToString() ?? "(null)",
+            request.RenderLocationOverlay,
+            request.RenderMinimap,
             hasLocationData);
 
-        if ((seiMessages == null || seiMessages.Count == 0) && !hasLocationData)
+        if ((seiMessages == null || seiMessages.Count == 0) && !hasLocationData && !request.RenderMinimap)
         {
             Log.Warning("[LOCATION DEBUG] No SEI messages and no location data to render - returning null");
             return null;
@@ -72,13 +67,13 @@ public class HudRendererService : IHudRendererService
         Log.Information(
             "Starting HUD rendering to directory: {Count} frames, {Width}x{Height}, {FrameRate} FPS, useMph={UseMph}",
             seiMessages.Count,
-            width,
-            height,
-            frameRate,
-            useMph);
+            request.Width,
+            request.Height,
+            request.FrameRate,
+            request.UseMph);
 
         // Create output directory
-        Directory.CreateDirectory(outputDirectory);
+        Directory.CreateDirectory(request.OutputDirectory);
 
         // Create temp directory for SEI JSON
         var tempDir = Path.Combine(Path.GetTempPath(), $"hud-render-{Guid.NewGuid():N}");
@@ -94,9 +89,10 @@ public class HudRendererService : IHudRendererService
             var seiJson = SerializeSeiMessages(seiMessages);
             await File.WriteAllTextAsync(seiJsonPath, seiJson, cancellationToken);
             Log.Debug("Wrote SEI JSON to: {Path}", seiJsonPath);
+            request.SeiJsonPath = seiJsonPath;
 
             // Build Python command arguments
-            var args = BuildPythonArgumentsForDirectory(seiJsonPath, outputDirectory, width, height, frameRate, useMph, locationStreetCity, fallbackLat, fallbackLon, renderLocationOverlay);
+            var args = BuildPythonArgumentsForDirectory(request);
             Log.Debug("Python arguments: {Args}", args);
 
             // Start Python process
@@ -143,7 +139,7 @@ public class HudRendererService : IHudRendererService
             }
 
             Log.Information("HUD rendering completed successfully");
-            return outputDirectory;
+            return request.OutputDirectory;
         }
         catch (OperationCanceledException)
         {
@@ -177,47 +173,52 @@ public class HudRendererService : IHudRendererService
         }
     }
 
-    private string BuildPythonArgumentsForDirectory(
-        string seiJsonPath,
-        string outputDirectory,
-        int width,
-        int height,
-        double frameRate,
-        bool useMph,
-        string locationStreetCity,
-        double? fallbackLat,
-        double? fallbackLon,
-        bool renderLocationOverlay)
+    private string BuildPythonArgumentsForDirectory(HudRenderRequest request)
     {
         var sb = new StringBuilder();
 
         sb.Append($"\"{HudRendererScript}\" ");
-        sb.Append($"--sei-json \"{seiJsonPath}\" ");
-        sb.Append($"--output-dir \"{outputDirectory}\" ");
-        sb.Append($"--width {width} ");
-        sb.Append($"--height {height} ");
-        sb.Append($"--framerate {frameRate.ToString("0.##", CultureInfo.InvariantCulture)} ");
-        if (useMph)
+        sb.Append($"--sei-json \"{request.SeiJsonPath}\" ");
+        sb.Append($"--output-dir \"{request.OutputDirectory}\" ");
+        sb.Append($"--width {request.Width} ");
+        sb.Append($"--height {request.Height} ");
+        sb.Append($"--framerate {request.FrameRate.ToString("0.##", CultureInfo.InvariantCulture)} ");
+        if (request.UseMph)
         {
             sb.Append("--use-mph ");
         }
 
-        if (renderLocationOverlay)
+        if (request.RenderSeiHud)
+        {
+            sb.Append("--enable-sei-hud ");
+        }
+
+        if (request.RenderMinimap)
+        {
+            sb.Append("--enable-minimap ");
+
+            if (!string.IsNullOrWhiteSpace(request.RouteJsonPath))
+            {
+                sb.Append($"--route-json \"{request.RouteJsonPath}\" ");
+            }
+        }
+
+        if (request.RenderLocationOverlay)
         {
             // Add location data
-            if (!string.IsNullOrWhiteSpace(locationStreetCity))
+            if (!string.IsNullOrWhiteSpace(request.LocationStreetCity))
             {
-                sb.Append($"--location-text \"{locationStreetCity}\" ");
+                sb.Append($"--location-text \"{request.LocationStreetCity}\" ");
             }
 
-            if (fallbackLat.HasValue)
+            if (request.FallbackLatitude.HasValue)
             {
-                sb.Append($"--fallback-lat {fallbackLat.Value.ToString("0.######", CultureInfo.InvariantCulture)} ");
+                sb.Append($"--fallback-lat {request.FallbackLatitude.Value.ToString("0.######", CultureInfo.InvariantCulture)} ");
             }
 
-            if (fallbackLon.HasValue)
+            if (request.FallbackLongitude.HasValue)
             {
-                sb.Append($"--fallback-lon {fallbackLon.Value.ToString("0.######", CultureInfo.InvariantCulture)} ");
+                sb.Append($"--fallback-lon {request.FallbackLongitude.Value.ToString("0.######", CultureInfo.InvariantCulture)} ");
             }
 
             sb.Append("--enable-location-overlay ");

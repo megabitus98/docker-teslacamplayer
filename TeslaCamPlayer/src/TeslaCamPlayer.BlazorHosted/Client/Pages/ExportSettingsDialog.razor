@@ -22,6 +22,7 @@
                 </MudSelect>
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeTimestamp" Label="Include timestamp overlay" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeLabels" Label="Include camera labels" />
+                <MudCheckBox Class="wrap-label" @bind-Checked="IncludeMinimap" Label="Include minimap overlay" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeLocation" Label="Include location overlay (city/GPS)" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeSeiHud" Label="Include SEI HUD overlay (telemetry data)" />
             </div>
@@ -41,11 +42,12 @@
     [Parameter] public string Quality { get; set; } = "medium";
     [Parameter] public bool IncludeTimestamp { get; set; } = true;
     [Parameter] public bool IncludeLabels { get; set; } = true;
+    [Parameter] public bool IncludeMinimap { get; set; } = true;
     [Parameter] public bool IncludeLocation { get; set; } = true;
     [Parameter] public bool IncludeSeiHud { get; set; } = true;
 
-    public record Result(string Format, string Resolution, string Quality, bool IncludeTimestamp, bool IncludeLabels, bool IncludeLocation, bool IncludeSeiHud);
+    public record Result(string Format, string Resolution, string Quality, bool IncludeTimestamp, bool IncludeLabels, bool IncludeMinimap, bool IncludeLocation, bool IncludeSeiHud);
 
     void Cancel() => MudDialog.Cancel();
-    void Confirm() => MudDialog.Close(DialogResult.Ok(new Result(Format, Resolution, Quality, IncludeTimestamp, IncludeLabels, IncludeLocation, IncludeSeiHud)));
+    void Confirm() => MudDialog.Close(DialogResult.Ok(new Result(Format, Resolution, Quality, IncludeTimestamp, IncludeLabels, IncludeMinimap, IncludeLocation, IncludeSeiHud)));
 }

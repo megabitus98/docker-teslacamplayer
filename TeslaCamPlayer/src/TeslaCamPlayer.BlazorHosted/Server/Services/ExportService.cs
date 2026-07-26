@@ -493,16 +493,24 @@ public class ExportService : IExportService
             // Optional overlays (location bottom-left, timestamp bottom-right)
             string finalLabel = "stacked";
 
-            // Location overlay: Use FFmpeg drawtext only when Python HUD renderer won't be invoked
-            // Python HUD renders location when location overlay is requested AND front camera exists
+            // Select exactly one map/location treatment. Python performs the tile preflight when it
+            // starts rendering; a failed preflight switches the whole job to its legacy location box.
             bool hasFrontCamera = byCamera.ContainsKey(Cameras.Front) && byCamera[Cameras.Front].Any(c => !c.IsFiller);
-            bool wantsLocationOverlay = request.IncludeLocationOverlay;
-            bool wantsSeiHud = request.IncludeSeiHud;
-            bool willUsePythonHud = (wantsSeiHud || wantsLocationOverlay) && hasFrontCamera;
+            var overlayPlan = ExportOverlayPlanner.Create(
+                request.IncludeMinimap,
+                tilesAvailable: true,
+                request.IncludeLocationOverlay,
+                request.IncludeSeiHud,
+                hasFrontCamera,
+                intervals);
+            bool wantsLocationOverlay = overlayPlan.RenderLegacyLocation;
+            bool wantsMinimap = overlayPlan.RenderMinimap;
+            bool wantsSeiHud = overlayPlan.RenderSeiHud;
+            bool willUsePythonHud = (wantsSeiHud || wantsLocationOverlay || wantsMinimap) && hasFrontCamera;
 
             Log.Information(
-                "[LOCATION DEBUG] IncludeLocationOverlay={IncludeLocationOverlay}, IncludeSeiHud={IncludeSeiHud}, hasFrontCamera={HasFrontCamera}, willUsePythonHud={WillUsePythonHud}",
-                wantsLocationOverlay, wantsSeiHud, hasFrontCamera, willUsePythonHud);
+                "Export overlays: Minimap={Minimap}, LegacyLocation={LegacyLocation}, SeiHud={SeiHud}, hasFrontCamera={HasFrontCamera}, willUsePythonHud={WillUsePythonHud}",
+                wantsMinimap, wantsLocationOverlay, wantsSeiHud, hasFrontCamera, willUsePythonHud);
 
             if (wantsLocationOverlay && !willUsePythonHud)
             {
@@ -562,8 +570,8 @@ public class ExportService : IExportService
             // SEI HUD and/or location overlay with live GPS
             // Invoke HUD renderer if either SEI HUD or location overlay is requested
             Log.Information(
-                "[LOCATION DEBUG] Checking Python HUD invocation: IncludeSeiHud={IncludeSeiHud}, IncludeLocationOverlay={IncludeLocationOverlay}",
-                wantsSeiHud, wantsLocationOverlay);
+                "Checking Python overlay invocation: SeiHud={SeiHud}, LegacyLocation={LegacyLocation}, Minimap={Minimap}",
+                wantsSeiHud, wantsLocationOverlay, wantsMinimap);
 
             if (willUsePythonHud)
             {
@@ -798,9 +806,9 @@ public class ExportService : IExportService
                         "[LOCATION DEBUG] SEI extraction complete: seiTimeline.Count={SeiCount}",
                         seiTimeline.Count);
 
-                    if (seiTimeline.Count > 0 && wantsSeiHud)
+                    if (seiTimeline.Count > 0 && overlayPlan.ResampleSei)
                     {
-                        // Resample SEI timeline to match export FPS so HUD duration matches video duration
+                        // Both the telemetry HUD and minimap need frame-aligned telemetry.
                         var resampledSeiMessages = ResampleSeiMessages(seiTimeline, seiFrameRate, exportDurationSeconds);
                         var timelineDurationSeconds = Math.Max(0, seiTimeline[seiTimeline.Count - 1].timeSeconds - seiTimeline[0].timeSeconds);
                         var resampledDurationSeconds = resampledSeiMessages.Count / seiFrameRate;
@@ -835,6 +843,17 @@ public class ExportService : IExportService
                         wantsLocationOverlay, willUsePythonHud);
                 }
 
+                // A front video without usable GPS/SEI cannot drive a minimap. Keep the export useful
+                // by switching the same Python pass to the legacy location box.
+                if (wantsMinimap && !hudFramesContainSei)
+                {
+                    wantsMinimap = false;
+                    wantsLocationOverlay = true;
+                    Log.Warning(
+                        "Minimap requested for export {JobId}, but no usable front-camera telemetry was found; using the legacy location overlay",
+                        jobId);
+                }
+
                 // If location overlay is requested but we have no SEI frames, synthesize placeholder frames so GPS from event.json is still shown
                 if (wantsLocationOverlay && (hudFrames == null || hudFrames.Count == 0))
                 {
@@ -857,7 +876,7 @@ public class ExportService : IExportService
                     var useMph = _settingsProvider.Settings.SpeedUnit == "mph";
 
                     // Pass location data only if overlay is enabled
-                    var streetCity = wantsLocationOverlay ? locationStreetCity : null;
+                    var streetCity = wantsLocationOverlay || wantsMinimap ? locationStreetCity : null;
                     double? lat = null;
                     double? lon = null;
 
@@ -873,15 +892,20 @@ public class ExportService : IExportService
 
                     await _hudRenderer.RenderHudFramesToDirectoryAsync(
                         hudFrames,
-                        hudFramesDir,
-                        outW,
-                        outH,
-                        seiFrameRate,
-                        useMph,
-                        streetCity,
-                        lat,
-                        lon,
-                        wantsLocationOverlay,
+                        new HudRenderRequest
+                        {
+                            OutputDirectory = hudFramesDir,
+                            Width = outW,
+                            Height = outH,
+                            FrameRate = seiFrameRate,
+                            UseMph = useMph,
+                            RenderSeiHud = wantsSeiHud,
+                            RenderLocationOverlay = wantsLocationOverlay,
+                            RenderMinimap = wantsMinimap,
+                            LocationStreetCity = streetCity,
+                            FallbackLatitude = lat,
+                            FallbackLongitude = lon
+                        },
                         cancel);
 
                     // Add HUD frames as FFmpeg input
