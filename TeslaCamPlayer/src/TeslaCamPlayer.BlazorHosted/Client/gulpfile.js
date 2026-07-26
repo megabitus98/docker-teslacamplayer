@@ -16,6 +16,13 @@ const paths = {
         src: "wwwroot/css/**/*.css",
         dest: "wwwroot/css/",
     },
+    maplibre: {
+        src: [
+            "node_modules/maplibre-gl/dist/maplibre-gl.js",
+            "node_modules/maplibre-gl/dist/maplibre-gl.css",
+        ],
+        dest: "wwwroot/lib/maplibre-gl/",
+    },
 };
 
 function buildScss() {
@@ -41,8 +48,15 @@ function watch() {
     gulp.watch(paths.scss.src, buildScss);
 }
 
+function copyMapLibre() {
+    return gulp
+        .src(paths.maplibre.src)
+        .pipe(gulp.dest(paths.maplibre.dest));
+}
+
 exports.styles = buildScss;
+exports.maplibre = copyMapLibre;
 exports.watch = watch;
 
-exports.default = buildScss;
+exports.default = gulp.parallel(buildScss, copyMapLibre);
 exports.publish = gulp.series(buildScss, minifyStyles);

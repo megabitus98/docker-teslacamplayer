@@ -46,6 +46,9 @@
                 SpeedUnit="@SpeedUnit"
                 IsVisible="@_showSeiHud"
                 IsVisibleChanged="@OnSeiHudVisibilityChanged" />
+        <SeiMinimap @ref="_seiMinimapRef"
+                    Clip="@_clip"
+                    IsVisible="@_showMinimap" />
     </div>
     <div class="controls">
         @if (IsExportMode)
@@ -79,6 +82,14 @@
                                Disabled="@(!_seiMetadataAvailable)"
                                AriaLabel="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide HUD" : "Show HUD"))"
                                OnClick="@ToggleSeiHud" />
+            </MudTooltip>
+            <MudTooltip Text="@(_showMinimap ? "Hide minimap" : "Show minimap")">
+                <MudIconButton Icon="@Icons.Material.Filled.Map"
+                               Size="Size.Medium"
+                               Variant="Variant.Outlined"
+                               Color="@(_showMinimap ? Color.Primary : Color.Default)"
+                               AriaLabel="@(_showMinimap ? "Hide minimap" : "Show minimap")"
+                               OnClick="@ToggleMinimap" />
             </MudTooltip>
             <MudBadge Content="@(_playbackSpeed != 1.0 ? $"{_playbackSpeed:0.##}x" : null)"
                       Visible="@(_playbackSpeed != 1.0)"

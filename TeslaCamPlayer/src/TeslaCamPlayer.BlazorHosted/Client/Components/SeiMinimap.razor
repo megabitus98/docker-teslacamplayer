@@ -1,0 +1,178 @@
+@namespace TeslaCamPlayer.BlazorHosted.Client.Components
+@using System.Net.Http.Json
+@using System.Text.Json
+@using TeslaCamPlayer.BlazorHosted.Shared.Models
+@inject HttpClient HttpClient
+@inject IJSRuntime JsRuntime
+@implements IAsyncDisposable
+
+<div class="sei-minimap-overlay"
+     hidden="@(!IsVisible)"
+     aria-hidden="true"
+     @ref="_container"></div>
+
+@code {
+    [Parameter]
+    public Clip Clip { get; set; }
+
+    [Parameter]
+    public bool IsVisible { get; set; } = true;
+
+    private ElementReference _container;
+    private IJSObjectReference _module;
+    private IJSObjectReference _instance;
+    private string _loadedClipPath = "";
+    private int _loadVersion;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        try
+        {
+            _module = await JsRuntime.InvokeAsync<IJSObjectReference>(
+                "import",
+                "./js/dashcam/minimap-interop.js?v=0.7.0");
+
+            JsonElement? theme = null;
+            try
+            {
+                theme = await HttpClient.GetFromJsonAsync<JsonElement>("Api/MinimapTheme");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Minimap theme load failed; using renderer defaults: {ex.Message}");
+            }
+
+            _instance = await _module.InvokeAsync<IJSObjectReference>(
+                "initializeMinimap",
+                _container,
+                theme);
+            await _instance.InvokeVoidAsync("setVisible", IsVisible);
+            await LoadRouteAsync(Clip);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Minimap initialization failed: {ex.Message}");
+        }
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        await _instance.InvokeVoidAsync("setVisible", IsVisible);
+        if (!string.Equals(
+                _loadedClipPath,
+                Clip?.DirectoryPath,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            await LoadRouteAsync(Clip);
+        }
+    }
+
+    private async Task LoadRouteAsync(Clip clip)
+    {
+        var version = ++_loadVersion;
+        _loadedClipPath = clip?.DirectoryPath ?? "";
+        if (_instance == null)
+        {
+            return;
+        }
+
+        MinimapRouteResponse route;
+        if (string.IsNullOrWhiteSpace(clip?.DirectoryPath))
+        {
+            route = new MinimapRouteResponse();
+        }
+        else
+        {
+            try
+            {
+                route = await HttpClient.GetFromJsonAsync<MinimapRouteResponse>(
+                    $"Api/MinimapRoute?clipDirectoryPath={Uri.EscapeDataString(clip.DirectoryPath)}")
+                    ?? new MinimapRouteResponse();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Minimap route load failed: {ex.Message}");
+                route = new MinimapRouteResponse
+                {
+                    FallbackLocation = clip.Event?.GetStreetAndCity() ?? ""
+                };
+            }
+        }
+
+        if (version == _loadVersion && _instance != null)
+        {
+            await _instance.InvokeVoidAsync("setRoute", route);
+        }
+    }
+
+    public async ValueTask UpdateTelemetryAsync(
+        object telemetry,
+        double eventSeconds,
+        bool discontinuity)
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _instance.InvokeVoidAsync(
+                "updateTelemetry",
+                telemetry,
+                eventSeconds,
+                discontinuity);
+        }
+        catch
+        {
+            // Playback remains authoritative if the optional map renderer fails.
+        }
+    }
+
+    public async ValueTask ClearTelemetryAsync()
+    {
+        if (_instance == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _instance.InvokeVoidAsync("clearTelemetry");
+        }
+        catch
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _loadVersion++;
+        try
+        {
+            if (_instance != null)
+            {
+                await _instance.InvokeVoidAsync("dispose");
+                await _instance.DisposeAsync();
+            }
+
+            if (_module != null)
+            {
+                await _module.DisposeAsync();
+            }
+        }
+        catch
+        {
+        }
+    }
+}

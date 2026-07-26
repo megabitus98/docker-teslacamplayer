@@ -8,7 +8,10 @@ namespace TeslaCamPlayer.BlazorHosted.Client.Components;
 public partial class ClipViewer
 {
     private SeiHud _seiHudRef;
+    private SeiMinimap _seiMinimapRef;
     private bool _showSeiHud = true;
+    private bool _showMinimap = true;
+    private bool _minimapDiscontinuityPending = true;
     private bool _seiMetadataAvailable = false;
     private IJSObjectReference _seiParserModule;
     private string _currentSeiHandle;
@@ -118,7 +121,7 @@ public partial class ClipViewer
 
     private async Task UpdateHudWithCurrentFrameAsync(double currentTimeSeconds)
     {
-        if (_seiHudRef == null || string.IsNullOrEmpty(_currentSeiHandle) || !_showSeiHud)
+        if (string.IsNullOrEmpty(_currentSeiHandle) || (!_showSeiHud && !_showMinimap))
         {
             return;
         }
@@ -131,7 +134,23 @@ public partial class ClipViewer
 
             if (seiData != null)
             {
-                await _seiHudRef.UpdateSeiDataAsync(seiData);
+                if (_showSeiHud && _seiHudRef != null)
+                {
+                    await _seiHudRef.UpdateSeiDataAsync(seiData);
+                }
+
+                if (_showMinimap && _seiMinimapRef != null && _clip != null && _currentSegment != null)
+                {
+                    var eventSeconds =
+                        (_currentSegment.StartDate - _clip.StartDate).TotalSeconds +
+                        currentTimeSeconds;
+                    var discontinuity = _minimapDiscontinuityPending;
+                    _minimapDiscontinuityPending = false;
+                    await _seiMinimapRef.UpdateTelemetryAsync(
+                        seiData,
+                        eventSeconds,
+                        discontinuity);
+                }
             }
         }
         catch { }
@@ -151,14 +170,31 @@ public partial class ClipViewer
         return Task.CompletedTask;
     }
 
+    private Task ToggleMinimap()
+    {
+        _showMinimap = !_showMinimap;
+        if (_showMinimap)
+        {
+            _minimapDiscontinuityPending = true;
+        }
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
     private async Task ClearSeiHudAsync()
     {
         _currentSeiHandle = null;
         _seiMetadataAvailable = false;
+        _minimapDiscontinuityPending = true;
 
         if (_seiHudRef != null)
         {
             await _seiHudRef.UpdateSeiDataAsync(null);
+        }
+
+        if (_seiMinimapRef != null)
+        {
+            await _seiMinimapRef.ClearTelemetryAsync();
         }
 
         await InvokeAsync(StateHasChanged);

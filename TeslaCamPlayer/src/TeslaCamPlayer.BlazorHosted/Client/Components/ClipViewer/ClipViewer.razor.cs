@@ -86,6 +86,7 @@ public partial class ClipViewer : ComponentBase, IDisposable
     public async Task SetClipAsync(Clip clip)
     {
         _clip = clip;
+        _minimapDiscontinuityPending = true;
         _triggerTile = clip?.Event.TriggerTileCamera() switch
         {
             Cameras.Front => Tile.Front,
@@ -115,6 +116,7 @@ public partial class ClipViewer : ComponentBase, IDisposable
         try { JsRuntime?.InvokeVoidAsync("unregisterEscHandler"); } catch { }
         try { _objRef?.Dispose(); } catch { }
         try { _seiHudRef?.DisposeAsync(); } catch { }
+        try { _seiMinimapRef?.DisposeAsync(); } catch { }
         try { _seiParserModule?.DisposeAsync(); } catch { }
     }
 

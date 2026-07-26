@@ -398,5 +398,6 @@ FodyWeavers.xsd
 *.sln.iml
 
 *.css
+src/TeslaCamPlayer.BlazorHosted/Client/wwwroot/lib/
 .idea/
 appsettings.*.json
