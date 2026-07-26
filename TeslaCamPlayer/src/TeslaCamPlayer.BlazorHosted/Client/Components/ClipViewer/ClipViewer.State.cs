@@ -111,6 +111,8 @@ public partial class ClipViewer
             }
         }, _loadSegmentCts.Token), timeout);
 
+        await ApplyPlaybackSpeedAsync();
+
         if (wasPlaying)
         {
             await TogglePlayingAsync(true);

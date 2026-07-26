@@ -11,8 +11,11 @@ public partial class ClipViewer
     private async Task SetPlaybackSpeedAsync(double speed)
     {
         _playbackSpeed = speed;
-        await ExecuteOnPlayers(async player => await player.SetPlaybackRateAsync(speed));
+        await ApplyPlaybackSpeedAsync();
     }
+
+    private Task ApplyPlaybackSpeedAsync()
+        => ExecuteOnPlayers(async player => await player.SetPlaybackRateAsync(_playbackSpeed));
 
     private Task TogglePlayingAsync(bool? play = null)
     {

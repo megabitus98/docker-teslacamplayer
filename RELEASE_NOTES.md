@@ -7,6 +7,18 @@ default template plus the auto-generated commit list.
 
 ---
 
+## v0.5.2
+
+### Fixes
+
+- Playback speed now stays at the selected rate when playback advances to
+  the next segment of the same clip. Cross-segment timeline seeks preserve
+  the selected rate as well, instead of replacing the video at `1x`.
+
+### Compatibility
+
+No migration or configuration change is required.
+
 ## v0.5.1
 
 Hardware-accelerated exports plus a wave of quality-of-life features
