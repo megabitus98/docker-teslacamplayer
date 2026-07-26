@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -874,6 +875,39 @@ public class ExportService : IExportService
                 {
                     hudFramesDir = Path.Combine(exportDir, $"{jobId}_hud_frames");
                     var useMph = _settingsProvider.Settings.SpeedUnit == "mph";
+                    string routeJsonPath = null;
+
+                    if (wantsMinimap)
+                    {
+                        var route = ExportMinimapRouteBuilder.Build(
+                            hudFrames,
+                            seiFrameRate,
+                            overlayPlan.RouteHistoryResetSeconds,
+                            locationStreetCity);
+
+                        if (route.Points.Count == 0)
+                        {
+                            wantsMinimap = false;
+                            wantsLocationOverlay = true;
+                            Log.Warning(
+                                "Minimap route for export {JobId} contained no valid GPS points; using the legacy location overlay",
+                                jobId);
+                        }
+                        else
+                        {
+                            Directory.CreateDirectory(hudFramesDir);
+                            routeJsonPath = Path.Combine(hudFramesDir, "minimap-route.json");
+                            await File.WriteAllTextAsync(
+                                routeJsonPath,
+                                JsonSerializer.Serialize(
+                                    route,
+                                    new JsonSerializerOptions
+                                    {
+                                        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+                                    }),
+                                cancel);
+                        }
+                    }
 
                     // Pass location data only if overlay is enabled
                     var streetCity = wantsLocationOverlay || wantsMinimap ? locationStreetCity : null;
@@ -904,7 +938,8 @@ public class ExportService : IExportService
                             RenderMinimap = wantsMinimap,
                             LocationStreetCity = streetCity,
                             FallbackLatitude = lat,
-                            FallbackLongitude = lon
+                            FallbackLongitude = lon,
+                            RouteJsonPath = routeJsonPath
                         },
                         cancel);
 

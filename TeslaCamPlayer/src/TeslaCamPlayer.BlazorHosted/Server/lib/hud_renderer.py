@@ -8,6 +8,7 @@ import json
 import sys
 import argparse
 import math
+import os
 from PIL import Image, ImageDraw, ImageFont
 
 # HUD Constants
@@ -57,7 +58,10 @@ def parse_args():
     parser.add_argument('--location-text', help='Street and city text (e.g., "Main St, San Francisco")')
     parser.add_argument('--fallback-lat', type=float, help='Fallback GPS latitude from event.json')
     parser.add_argument('--fallback-lon', type=float, help='Fallback GPS longitude from event.json')
+    parser.add_argument('--enable-sei-hud', action='store_true', help='Render the telemetry HUD')
     parser.add_argument('--enable-location-overlay', action='store_true', help='Render location overlay (city/GPS)')
+    parser.add_argument('--enable-minimap', action='store_true', help='Render the game-style minimap')
+    parser.add_argument('--route-json', help='Path to the selected export route JSON')
     return parser.parse_args()
 
 def load_sei_messages(json_path):
@@ -481,22 +485,14 @@ def draw_location_overlay(draw, width, height, location_text, latitude, longitud
         fallback_lat: Fallback latitude from event.json
         fallback_lon: Fallback longitude from event.json
     """
-    sys.stderr.write(f"[LOCATION DEBUG] draw_location_overlay called: location_text={location_text}, latitude={latitude}, longitude={longitude}, fallback_lat={fallback_lat}, fallback_lon={fallback_lon}\n")
-    sys.stderr.flush()
-
     # Determine which GPS to use (SEI or fallback)
     gps_lat = latitude
     gps_lon = longitude
 
     # Use fallback if SEI GPS is missing or invalid
     if gps_lat is None or gps_lon is None or (gps_lat == 0.0 and gps_lon == 0.0):
-        sys.stderr.write(f"[LOCATION DEBUG] SEI GPS invalid/missing, using fallback: fallback_lat={fallback_lat}, fallback_lon={fallback_lon}\n")
-        sys.stderr.flush()
         gps_lat = fallback_lat
         gps_lon = fallback_lon
-    else:
-        sys.stderr.write(f"[LOCATION DEBUG] Using SEI GPS: {gps_lat}, {gps_lon}\n")
-        sys.stderr.flush()
 
     # Build location string
     parts = []
@@ -515,13 +511,9 @@ def draw_location_overlay(draw, width, height, location_text, latitude, longitud
 
     # If no location data at all, skip rendering
     if not parts:
-        sys.stderr.write("[LOCATION DEBUG] No location data to display - skipping render\n")
-        sys.stderr.flush()
         return
 
     full_text = " ".join(parts)
-    sys.stderr.write(f"[LOCATION DEBUG] Rendering location text: {full_text}\n")
-    sys.stderr.flush()
 
     # Measure text
     bbox = draw.textbbox((0, 0), full_text, font=font)
@@ -549,7 +541,7 @@ def draw_location_overlay(draw, width, height, location_text, latitude, longitud
     text_y = box_y + LOCATION_PADDING
     draw.text((text_x, text_y), full_text, fill=LOCATION_TEXT_COLOR, font=font)
 
-def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_location_overlay=False, location_text=None, fallback_lat=None, fallback_lon=None):
+def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_location_overlay=False, location_text=None, fallback_lat=None, fallback_lon=None, enable_sei_hud=True):
     """Create a single HUD frame"""
     # Create transparent image
     img = Image.new('RGBA', (width, height), (0, 0, 0, 0))
@@ -577,6 +569,9 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
     # Draw location overlay at bottom-left (even if telemetry is None, we can use fallback GPS)
     if enable_location_overlay:
         draw_location_overlay(draw, width, height, location_text, latitude, longitude, fallback_lat, fallback_lon, font_location)
+
+    if not enable_sei_hud:
+        return img
 
     # Parse telemetry data for HUD rendering
     if telemetry is None:
@@ -651,13 +646,44 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
 def main():
     args = parse_args()
 
-    sys.stderr.write(f"[LOCATION DEBUG] hud_renderer.py started with args: enable_location_overlay={args.enable_location_overlay}, location_text={args.location_text}, fallback_lat={args.fallback_lat}, fallback_lon={args.fallback_lon}\n")
-    sys.stderr.flush()
-
     # Load SEI messages
     messages = load_sei_messages(args.sei_json)
     total = len(messages)
     state = HudRenderState(args.framerate)
+    minimap_renderer = None
+
+    if args.enable_minimap:
+        try:
+            from minimap_draw import MinimapRenderer
+            from minimap_tiles import preflight_route_tiles
+
+            if not args.route_json:
+                raise ValueError("route JSON was not provided")
+            with open(args.route_json, 'r', encoding='utf-8') as route_file:
+                route_document = json.load(route_file)
+            route_points = route_document.get('points') or route_document.get('Points') or []
+            cache_parent = args.output_dir or os.path.dirname(args.route_json)
+            cache_directory = os.path.join(cache_parent, 'minimap_tiles')
+            preflight = preflight_route_tiles(route_points, cache_directory)
+            sys.stderr.write(f"Minimap tile preflight: {preflight.reason}\n")
+            sys.stderr.flush()
+            if preflight.available:
+                minimap_renderer = MinimapRenderer(
+                    args.width,
+                    args.height,
+                    args.framerate,
+                    route_document,
+                    preflight.features
+                )
+            else:
+                args.enable_location_overlay = True
+        except Exception as error:
+            # Whole-job fallback: never leave a half-rendered minimap in an export.
+            sys.stderr.write(
+                f"Minimap preflight fallback ({type(error).__name__}); rendering legacy location overlay\n"
+            )
+            sys.stderr.flush()
+            args.enable_location_overlay = True
 
     sys.stderr.write(f"Rendering {total} HUD frames to {'pipe' if args.pipe else args.output_dir}...\n")
     sys.stderr.flush()
@@ -673,8 +699,11 @@ def main():
             args.enable_location_overlay,
             args.location_text,
             args.fallback_lat,
-            args.fallback_lon
+            args.fallback_lon,
+            args.enable_sei_hud
         )
+        if minimap_renderer is not None:
+            img.alpha_composite(minimap_renderer.render(i, telemetry))
 
         if args.pipe:
             # Output raw RGBA to stdout

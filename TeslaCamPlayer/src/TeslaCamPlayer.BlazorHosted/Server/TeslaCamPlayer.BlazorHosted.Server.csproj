@@ -62,11 +62,21 @@
     <ItemGroup>
         <None Remove="lib\ffprobe.exe" />
         <None Remove="lib\hud_renderer.py" />
+        <None Remove="lib\minimap_draw.py" />
+        <None Remove="lib\minimap_tiles.py" />
         <Content Include="lib\ffprobe.exe">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
         </Content>
         <Content Include="lib\hud_renderer.py">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+            <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        </Content>
+        <Content Include="lib\minimap_draw.py">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+            <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        </Content>
+        <Content Include="lib\minimap_tiles.py">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
         </Content>

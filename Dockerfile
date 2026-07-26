@@ -75,10 +75,10 @@ COPY --from=client-build   /client-static/css/ /app/teslacamplayer/wwwroot/css/
 # Copy HUD rendering scripts
 COPY TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Server/lib/ /app/teslacamplayer/lib/
 
-# Install Python and Pillow for HUD renderer
+# Install Python dependencies for HUD and vector minimap rendering
 RUN apt-get update && \
     apt-get install -y --no-install-recommends python3 python3-pip fonts-dejavu-core && \
-    pip3 install --no-cache-dir --break-system-packages Pillow && \
+    pip3 install --no-cache-dir --break-system-packages Pillow mapbox-vector-tile==2.2.0 && \
     rm -rf /var/lib/apt/lists/* && \
     chmod +x /app/teslacamplayer/lib/hud_renderer.py
 
