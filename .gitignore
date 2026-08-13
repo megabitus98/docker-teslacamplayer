@@ -60,3 +60,7 @@ dist/
 # Local design docs / specs
 docs/superpowers/
 .worktrees/
+
+# Python test caches
+__pycache__/
+*.py[cod]
