@@ -7,7 +7,7 @@
     "background": "rgba(16,20,24,0.55)",
     "maskOpaqueRadius": 0.88,
     "ringColor": "rgba(255,255,255,0.35)",
-    "diameterCss": "clamp(172px, 16vw, 215px)",
+    "diameterCss": "clamp(112px, min(16vw, 28vh), 215px)",
     "exportHeightRatio": 0.2,
     "exportMinimumPixels": 120,
     "exportMaximumPixels": 432
@@ -22,6 +22,7 @@
     "accentColor": "#37cfee",
     "widthAt215Pixels": 5,
     "historySeconds": 8,
+    "aheadSeconds": 30,
     "historyMaximumOpacity": 0.72
   },
   "labels": {

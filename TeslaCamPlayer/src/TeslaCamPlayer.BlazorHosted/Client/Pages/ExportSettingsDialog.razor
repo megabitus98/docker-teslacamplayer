@@ -23,7 +23,7 @@
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeTimestamp" Label="Include timestamp overlay" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeLabels" Label="Include camera labels" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeMinimap" Label="Include minimap overlay" />
-                <MudCheckBox Class="wrap-label" @bind-Checked="IncludeLocation" Label="Include location overlay (city/GPS)" />
+                <MudCheckBox Class="wrap-label" @bind-Checked="IncludeLocation" Label="@LocationOverlayLabel" />
                 <MudCheckBox Class="wrap-label" @bind-Checked="IncludeSeiHud" Label="Include SEI HUD overlay (telemetry data)" />
             </div>
         </div>
@@ -45,6 +45,10 @@
     [Parameter] public bool IncludeMinimap { get; set; } = true;
     [Parameter] public bool IncludeLocation { get; set; } = true;
     [Parameter] public bool IncludeSeiHud { get; set; } = true;
+
+    private string LocationOverlayLabel => IncludeMinimap
+        ? "Use location overlay if minimap is unavailable"
+        : "Include location overlay (city/GPS)";
 
     public record Result(string Format, string Resolution, string Quality, bool IncludeTimestamp, bool IncludeLabels, bool IncludeMinimap, bool IncludeLocation, bool IncludeSeiHud);
 

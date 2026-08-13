@@ -14,6 +14,9 @@ public sealed class MinimapRouteService : IMinimapRouteService
     private const double ImplausibleDistanceMetres = 500;
     private const double ImplausibleSpeedMetresPerSecond = 100;
     private const double SpeedCheckMinimumDistanceMetres = 100;
+    // Tesla one-minute files commonly have timestamp/duration seams of up to ~1.4 s even
+    // though their telemetry is continuous. Larger holes still reset route history.
+    private static readonly TimeSpan SegmentSeamTolerance = TimeSpan.FromSeconds(2);
 
     private readonly ISeiParserService _seiParser;
     private readonly IMp4TimingService _mp4Timing;
@@ -73,7 +76,7 @@ public sealed class MinimapRouteService : IMinimapRouteService
             cancellationToken.ThrowIfCancellationRequested();
 
             if (previousSegmentEnd.HasValue &&
-                segment.StartDate - previousSegmentEnd.Value > TimeSpan.FromMilliseconds(50))
+                segment.StartDate - previousSegmentEnd.Value > SegmentSeamTolerance)
             {
                 breakBeforeNextValidPoint = true;
             }

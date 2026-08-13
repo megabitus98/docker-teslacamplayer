@@ -1,11 +1,16 @@
 import {
     abbreviateStreet,
+    buildAheadGeoJson,
+    buildHistoryGeoJson,
+    buildRouteIndex,
     interpolateRoutePoint,
     northBadgePosition,
+    maximumLabelCount,
     normalizeAngle,
     selectLabelAnchors,
     smoothHeading,
     splitRouteSegments,
+    shouldStartMinimap,
     updateCurrentStreet
 } from "./minimap-core.mjs";
 
@@ -52,6 +57,7 @@ export function initializeMinimap(container, options) {
     let animationFrame = 0;
     let routePoints = [];
     let routeSegments = [];
+    let routeIndex = buildRouteIndex([]);
     let fallbackLocation = "";
     let targetTelemetry = null;
     let displayCenter = null;
@@ -67,6 +73,13 @@ export function initializeMinimap(container, options) {
         candidate: null,
         candidateSince: 0
     };
+    const motionPreference = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let reduceMotion = Boolean(motionPreference?.matches);
+    const onMotionPreferenceChanged = event => {
+        reduceMotion = Boolean(event.matches);
+        snapOnNextFrame = true;
+    };
+    motionPreference?.addEventListener?.("change", onMotionPreferenceChanged);
 
     function startMap() {
         clearTimeout(readinessTimer);
@@ -189,6 +202,7 @@ export function initializeMinimap(container, options) {
             .filter(Boolean)
             .sort((first, second) => first.seconds - second.seconds);
         routeSegments = splitRouteSegments(routePoints);
+        routeIndex = buildRouteIndex(routeSegments);
         fallbackLocation = String(
             routeResponse?.fallbackLocation ??
             routeResponse?.FallbackLocation ??
@@ -208,6 +222,7 @@ export function initializeMinimap(container, options) {
             displayCenter = [first.longitude, first.latitude];
             displayBearing = first.heading;
             snapOnNextFrame = true;
+            positionNorthBadge();
         } else {
             gpsReadinessTimer = window.setTimeout(() => {
                 if (!targetTelemetry) {
@@ -216,7 +231,13 @@ export function initializeMinimap(container, options) {
             }, 3_000);
         }
 
-        if (failed && visible) {
+        if (shouldStartMinimap({
+            visible,
+            routePointCount: routePoints.length,
+            mapExists: Boolean(map),
+            failed,
+            routeChanged: true
+        })) {
             startMap();
         } else if (mapLoaded) {
             map.jumpTo({
@@ -241,15 +262,19 @@ export function initializeMinimap(container, options) {
         targetEventSeconds = numberOr(eventSeconds, targetEventSeconds);
         snapOnNextFrame ||= Boolean(discontinuity);
         updateFallbackText();
-        if (failed && visible) {
-            startMap();
-        }
     }
 
     function setVisible(nextVisible) {
+        const wasVisible = visible;
         visible = Boolean(nextVisible);
         container.hidden = !visible;
-        if (visible && failed) {
+        if (shouldStartMinimap({
+            visible,
+            routePointCount: routePoints.length,
+            mapExists: Boolean(map),
+            failed,
+            retryRequested: visible && !wasVisible
+        })) {
             startMap();
         } else if (visible && map) {
             requestAnimationFrame(() => map?.resize());
@@ -278,7 +303,7 @@ export function initializeMinimap(container, options) {
                 ? targetTelemetry.heading
                 : routePosition?.heading ?? displayBearing;
 
-            if (snapOnNextFrame || !displayCenter) {
+            if (reduceMotion || snapOnNextFrame || !displayCenter) {
                 displayCenter = targetCenter;
                 displayBearing = normalizeAngle(targetBearing);
                 displayEventSeconds = targetEventSeconds;
@@ -336,7 +361,7 @@ export function initializeMinimap(container, options) {
             displayBearing,
             center,
             center,
-            Math.max(0, center - 11));
+            Math.max(0, center - 14));
         dom.north.style.left = `${badge.x}px`;
         dom.north.style.top = `${badge.y}px`;
     }
@@ -351,12 +376,28 @@ export function initializeMinimap(container, options) {
         }
 
         setGeoJsonSource("minimap-route-ahead", buildAheadGeoJson(
-            routeSegments,
-            displayEventSeconds));
+            routeIndex,
+            displayEventSeconds,
+            currentMapBounds()));
         setGeoJsonSource("minimap-route-history", buildHistoryGeoJson(
-            routeSegments,
+            routeIndex,
             displayEventSeconds,
             numberOr(theme.route?.historySeconds, 8)));
+    }
+
+    function currentMapBounds() {
+        const bounds = map?.getBounds?.();
+        if (!bounds) {
+            return null;
+        }
+        const west = Number(bounds.getWest?.() ?? bounds._sw?.lng);
+        const east = Number(bounds.getEast?.() ?? bounds._ne?.lng);
+        const south = Number(bounds.getSouth?.() ?? bounds._sw?.lat);
+        const north = Number(bounds.getNorth?.() ?? bounds._ne?.lat);
+        return Number.isFinite(west) && Number.isFinite(east) &&
+            Number.isFinite(south) && Number.isFinite(north)
+            ? { west, east, south, north }
+            : null;
     }
 
     function setGeoJsonSource(id, data) {
@@ -428,9 +469,13 @@ export function initializeMinimap(container, options) {
 
         const anchors = selectLabelAnchors(candidates, {
             currentStreet: streetState.current,
-            maximum: numberOr(theme.labels?.maximumCrossStreets, 3),
-            maximumRadius: numberOr(theme.labels?.anchorMaximumRadius, 0.82),
-            minimumRadius: 0.2
+            maximum: maximumLabelCount(
+                dom.disc.clientWidth,
+                numberOr(theme.labels?.maximumCrossStreets, 3)),
+            maximumRadius: Math.min(
+                0.70,
+                numberOr(theme.labels?.anchorMaximumRadius, 0.82)),
+            minimumRadius: 0.28
         });
         setGeoJsonSource("minimap-cross-streets", {
             type: "FeatureCollection",
@@ -459,11 +504,11 @@ export function initializeMinimap(container, options) {
         clearTimeout(readinessTimer);
         clearTimeout(gpsReadinessTimer);
         cancelAnimationFrame(animationFrame);
+        motionPreference?.removeEventListener?.("change", onMotionPreferenceChanged);
         removeMap();
         container.replaceChildren();
     }
 
-    startMap();
     animationFrame = requestAnimationFrame(animate);
 
     return {
@@ -478,8 +523,8 @@ export function initializeMinimap(container, options) {
 function createMinimapDom(container, theme) {
     container.replaceChildren();
     container.style.setProperty(
-        "--minimap-size",
-        theme.disc?.diameterCss ?? "clamp(172px, 16vw, 215px)");
+        "--minimap-fullscreen-size",
+        theme.disc?.diameterCss ?? "clamp(112px, min(16vw, 28vh), 215px)");
     container.style.setProperty(
         "--minimap-background",
         theme.disc?.background ?? "rgba(16,20,24,0.55)");
@@ -744,67 +789,6 @@ function pickNumber(source, names, fallback = Number.NaN) {
 function numberOr(value, fallback) {
     const number = Number(value);
     return Number.isFinite(number) ? number : fallback;
-}
-
-function buildAheadGeoJson(segments, seconds) {
-    const features = [];
-    let foundCurrent = false;
-    for (const segment of segments) {
-        if (segment.length === 0 || segment.at(-1).seconds < seconds) {
-            continue;
-        }
-
-        const coordinates = [];
-        if (!foundCurrent && segment[0].seconds <= seconds) {
-            const current = interpolateRoutePoint(segment, seconds);
-            if (current) {
-                coordinates.push([current.longitude, current.latitude]);
-            }
-            foundCurrent = true;
-        }
-
-        for (const point of segment) {
-            if (point.seconds > seconds || foundCurrent && segment[0].seconds > seconds) {
-                coordinates.push([point.longitude, point.latitude]);
-            }
-        }
-
-        if (coordinates.length >= 2) {
-            features.push(lineFeature(coordinates));
-        }
-    }
-
-    return { type: "FeatureCollection", features };
-}
-
-function buildHistoryGeoJson(segments, seconds, historySeconds) {
-    const segment = segments.find(candidate =>
-        candidate.length > 0 &&
-        candidate[0].seconds <= seconds &&
-        candidate.at(-1).seconds >= seconds);
-    if (!segment) {
-        return EMPTY_FEATURE_COLLECTION;
-    }
-
-    const firstSeconds = Math.max(segment[0].seconds, seconds - historySeconds);
-    const coordinates = [];
-    const start = interpolateRoutePoint(segment, firstSeconds);
-    const end = interpolateRoutePoint(segment, seconds);
-    if (start) {
-        coordinates.push([start.longitude, start.latitude]);
-    }
-    for (const point of segment) {
-        if (point.seconds > firstSeconds && point.seconds < seconds) {
-            coordinates.push([point.longitude, point.latitude]);
-        }
-    }
-    if (end) {
-        coordinates.push([end.longitude, end.latitude]);
-    }
-
-    return coordinates.length >= 2
-        ? { type: "FeatureCollection", features: [lineFeature(coordinates)] }
-        : EMPTY_FEATURE_COLLECTION;
 }
 
 function lineFeature(coordinates) {

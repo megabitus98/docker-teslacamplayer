@@ -152,6 +152,18 @@ public partial class ClipViewer
                         discontinuity);
                 }
             }
+            else
+            {
+                _minimapDiscontinuityPending = true;
+                if (_showSeiHud && _seiHudRef != null)
+                {
+                    await _seiHudRef.UpdateSeiDataAsync(null);
+                }
+                if (_showMinimap && _seiMinimapRef != null)
+                {
+                    await _seiMinimapRef.ClearTelemetryAsync();
+                }
+            }
         }
         catch { }
     }

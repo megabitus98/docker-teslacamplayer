@@ -30,6 +30,15 @@ public class ExportOverlayPlanTests
     }
 
     [Fact]
+    public void Plan_MinimapOnTilesUnavailableAndFallbackOn_LegacyBox()
+    {
+        var plan = Plan(includeMinimap: true, tilesAvailable: false, includeLocation: true);
+
+        Assert.Equal(ExportMapOverlay.LegacyLocation, plan.MapOverlay);
+        Assert.True(plan.RenderLegacyLocation);
+    }
+
+    [Fact]
     public void Plan_MinimapOffLocationOn_LegacyBox()
     {
         var plan = Plan(includeMinimap: false, tilesAvailable: true, includeLocation: true);
@@ -68,6 +77,7 @@ public class ExportOverlayPlanTests
             hasFrontTelemetry: false);
 
         Assert.Equal(ExportMapOverlay.LegacyLocation, plan.MapOverlay);
+        Assert.True(plan.RenderLegacyLocation);
         Assert.False(plan.ResampleSei);
     }
 

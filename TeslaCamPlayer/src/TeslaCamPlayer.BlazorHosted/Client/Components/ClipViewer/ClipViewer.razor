@@ -48,6 +48,7 @@
                 IsVisibleChanged="@OnSeiHudVisibilityChanged" />
         <SeiMinimap @ref="_seiMinimapRef"
                     Clip="@_clip"
+                    IsFullscreen="@IsFullscreen"
                     IsVisible="@_showMinimap" />
     </div>
     <div class="controls">
@@ -70,7 +71,7 @@
                                Size="Size.Medium"
                                Variant="Variant.Outlined"
                                Color="@(IsGridLocked ? Color.Primary : Color.Default)"
-                               AriaLabel="@(IsGridLocked ? "Grid locked" : "Grid scaling")"
+                               aria-label="@(IsGridLocked ? "Grid locked" : "Grid scaling")"
                                OnClick="@ToggleGridMode"
                                Class="grid-mode-toggle" />
             </MudTooltip>
@@ -80,7 +81,7 @@
                                Variant="Variant.Outlined"
                                Color="@(_showSeiHud ? Color.Primary : Color.Default)"
                                Disabled="@(!_seiMetadataAvailable)"
-                               AriaLabel="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide HUD" : "Show HUD"))"
+                               aria-label="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide HUD" : "Show HUD"))"
                                OnClick="@ToggleSeiHud" />
             </MudTooltip>
             <MudTooltip Text="@(_showMinimap ? "Hide minimap" : "Show minimap")">
@@ -88,7 +89,7 @@
                                Size="Size.Medium"
                                Variant="Variant.Outlined"
                                Color="@(_showMinimap ? Color.Primary : Color.Default)"
-                               AriaLabel="@(_showMinimap ? "Hide minimap" : "Show minimap")"
+                               aria-label="@(_showMinimap ? "Hide minimap" : "Show minimap")"
                                OnClick="@ToggleMinimap" />
             </MudTooltip>
             <MudBadge Content="@(_playbackSpeed != 1.0 ? $"{_playbackSpeed:0.##}x" : null)"

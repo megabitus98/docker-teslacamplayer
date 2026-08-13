@@ -32,6 +32,40 @@ public class ExportMinimapRouteTests
         Assert.Equal("Bulevardul Theodor Pallady, Sectorul 3", route.FallbackLocation);
     }
 
+    [Fact]
+    public void Build_NullTelemetryGap_MarksNextCoordinateAsNewSegment()
+    {
+        var frames = new List<SeiMetadata>
+        {
+            Point(44.4100, 26.1600, 90),
+            null,
+            Point(44.4102, 26.1602, 92)
+        };
+
+        var route = ExportMinimapRouteBuilder.Build(frames, 1, new double[0], "");
+
+        Assert.Equal(2, route.Points.Count);
+        Assert.True(route.Points[0].BreakBefore);
+        Assert.True(route.Points[1].BreakBefore);
+    }
+
+    [Fact]
+    public void Build_FinalUnsampledPointAfterGap_PreservesPendingBreak()
+    {
+        var frames = new List<SeiMetadata>();
+        for (var index = 0; index < 10; index++)
+        {
+            frames.Add(index == 8
+                ? null
+                : Point(44.4100 + index * 0.000001, 26.1600, 90));
+        }
+
+        var route = ExportMinimapRouteBuilder.Build(frames, 30, new double[0], "");
+
+        Assert.Equal(2, route.Points.Count);
+        Assert.True(route.Points[^1].BreakBefore);
+    }
+
     private static SeiMetadata Point(double latitude, double longitude, double heading)
         => new()
         {

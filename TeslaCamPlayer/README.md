@@ -105,4 +105,10 @@ This software uses libraries from the FFmpeg project under the LGPLv2.1
 The Windows build of this software includes a copy of ffprobe.exe, compiled by: https://github.com/BtbN/FFmpeg-Builds/releases  
 More info and sources for FFmpeg can be found on: https://ffmpeg.org/
 
+## Map data
+
+The minimap uses [OpenFreeMap](https://openfreemap.org/) tiles in the
+[OpenMapTiles](https://openmaptiles.org/) schema. Map data is © OpenStreetMap
+contributors; see the [OpenStreetMap copyright and license page](https://www.openstreetmap.org/copyright).
+
 [def]: releases

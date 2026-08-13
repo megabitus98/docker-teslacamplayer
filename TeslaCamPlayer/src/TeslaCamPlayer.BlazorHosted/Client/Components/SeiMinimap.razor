@@ -6,7 +6,7 @@
 @inject IJSRuntime JsRuntime
 @implements IAsyncDisposable
 
-<div class="sei-minimap-overlay"
+<div class="sei-minimap-overlay @(IsFullscreen ? "is-fullscreen-mode" : "is-grid-mode")"
      hidden="@(!IsVisible)"
      aria-hidden="true"
      @ref="_container"></div>
@@ -17,6 +17,9 @@
 
     [Parameter]
     public bool IsVisible { get; set; } = true;
+
+    [Parameter]
+    public bool IsFullscreen { get; set; }
 
     private ElementReference _container;
     private IJSObjectReference _module;

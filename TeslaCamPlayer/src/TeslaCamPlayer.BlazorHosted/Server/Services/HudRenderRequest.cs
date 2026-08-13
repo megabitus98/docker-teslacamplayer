@@ -10,6 +10,7 @@ public sealed class HudRenderRequest
     public bool UseMph { get; init; }
     public bool RenderSeiHud { get; init; } = true;
     public bool RenderLocationOverlay { get; init; }
+    public bool AllowLocationFallback { get; init; }
     public bool RenderMinimap { get; init; }
     public string LocationStreetCity { get; init; }
     public double? FallbackLatitude { get; init; }

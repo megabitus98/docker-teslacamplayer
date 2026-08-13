@@ -71,7 +71,7 @@ Creates `dist/TeslaCamPlayer-Windows-x64.zip` containing:
 - Setup and run scripts
 - Sample configuration
 
-**Requirements:** FFmpeg 6.1+, Python 3.8+, and Pillow library (see `README.txt` in the ZIP for details)
+**Requirements:** FFmpeg 6.1+, Python 3.8+, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.txt` in the ZIP for details)
 
 ### Linux Portable Build
 
@@ -86,7 +86,13 @@ Creates `dist/TeslaCamPlayer-Linux-x64.tar.gz` containing:
 - Setup and run scripts
 - Sample configuration
 
-**Requirements:** ffmpeg 6.1+, python3, and Pillow library (see `README.md` in the archive for details)
+**Requirements:** ffmpeg 6.1+, python3, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.md` in the archive for details)
+
+### Map data attribution
+
+The minimap uses [OpenFreeMap](https://openfreemap.org/) tiles in the
+[OpenMapTiles](https://openmaptiles.org/) schema. Map data is © OpenStreetMap
+contributors; see the [OpenStreetMap copyright and license page](https://www.openstreetmap.org/copyright).
 
 ### Docker Build (Existing)
 

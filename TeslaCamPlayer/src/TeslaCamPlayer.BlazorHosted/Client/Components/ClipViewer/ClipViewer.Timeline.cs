@@ -89,6 +89,7 @@ public partial class ClipViewer
             }
 
             var secondsIntoSegment = (scrubToDate - segment.StartDate).TotalSeconds;
+            _minimapDiscontinuityPending = true;
             await ExecuteOnPlayers(async player => await player.SetTimeAsync(secondsIntoSegment));
         }
         catch

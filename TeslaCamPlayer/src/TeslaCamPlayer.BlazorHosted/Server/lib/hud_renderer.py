@@ -60,6 +60,7 @@ def parse_args():
     parser.add_argument('--fallback-lon', type=float, help='Fallback GPS longitude from event.json')
     parser.add_argument('--enable-sei-hud', action='store_true', help='Render the telemetry HUD')
     parser.add_argument('--enable-location-overlay', action='store_true', help='Render location overlay (city/GPS)')
+    parser.add_argument('--allow-location-fallback', action='store_true', help='Use the location overlay if minimap preflight fails')
     parser.add_argument('--enable-minimap', action='store_true', help='Render the game-style minimap')
     parser.add_argument('--route-json', help='Path to the selected export route JSON')
     return parser.parse_args()
@@ -654,7 +655,7 @@ def main():
 
     if args.enable_minimap:
         try:
-            from minimap_draw import MinimapRenderer
+            from minimap_draw import MinimapRenderer, load_theme
             from minimap_tiles import preflight_route_tiles
 
             if not args.route_json:
@@ -662,9 +663,17 @@ def main():
             with open(args.route_json, 'r', encoding='utf-8') as route_file:
                 route_document = json.load(route_file)
             route_points = route_document.get('points') or route_document.get('Points') or []
-            cache_parent = args.output_dir or os.path.dirname(args.route_json)
-            cache_directory = os.path.join(cache_parent, 'minimap_tiles')
-            preflight = preflight_route_tiles(route_points, cache_directory)
+            cache_parent = os.path.dirname(args.output_dir or args.route_json)
+            cache_directory = os.environ.get('MINIMAP_TILE_CACHE_PATH') or os.path.join(
+                cache_parent,
+                'minimap_tile_cache',
+            )
+            theme = load_theme()
+            preflight = preflight_route_tiles(
+                route_points,
+                cache_directory,
+                tilejson_url=theme.get('tileJsonUrl'),
+            )
             sys.stderr.write(f"Minimap tile preflight: {preflight.reason}\n")
             sys.stderr.flush()
             if preflight.available:
@@ -673,17 +682,18 @@ def main():
                     args.height,
                     args.framerate,
                     route_document,
-                    preflight.features
+                    preflight.features,
+                    theme,
                 )
             else:
-                args.enable_location_overlay = True
+                args.enable_location_overlay = args.allow_location_fallback
         except Exception as error:
             # Whole-job fallback: never leave a half-rendered minimap in an export.
             sys.stderr.write(
                 f"Minimap preflight fallback ({type(error).__name__}); rendering legacy location overlay\n"
             )
             sys.stderr.flush()
-            args.enable_location_overlay = True
+            args.enable_location_overlay = args.allow_location_fallback
 
     sys.stderr.write(f"Rendering {total} HUD frames to {'pipe' if args.pipe else args.output_dir}...\n")
     sys.stderr.flush()
@@ -703,7 +713,7 @@ def main():
             args.enable_sei_hud
         )
         if minimap_renderer is not None:
-            img.alpha_composite(minimap_renderer.render(i, telemetry))
+            minimap_renderer.render_into(img, i, telemetry)
 
         if args.pipe:
             # Output raw RGBA to stdout

@@ -10,7 +10,7 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
    - Download and install FFmpeg: https://ffmpeg.org/download.html
      - Add to PATH or place `ffmpeg.exe` in the application folder
    - Download and install Python 3.8+: https://www.python.org/downloads/
-   - Install Pillow: Open Command Prompt and run `pip install Pillow`
+   - Install renderer dependencies: Open Command Prompt and run `pip install Pillow mapbox-vector-tile==2.2.0`
 
 2. **Configure:**
    - Edit `appsettings.json`
@@ -26,7 +26,7 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
    ```bash
    sudo apt update
    sudo apt install ffmpeg python3 python3-pip
-   pip3 install Pillow
+   pip3 install Pillow mapbox-vector-tile==2.2.0
    ```
 
 2. **Configure:**
@@ -73,7 +73,7 @@ Configure these in the WebUI settings dialog, through environment variables, or 
 
 ### "HUD renderer failed"
 - Verify Python 3 is installed and in PATH
-- Install Pillow: `pip install Pillow` (Windows) or `pip3 install Pillow` (Linux)
+- Install renderer dependencies: `pip install Pillow mapbox-vector-tile==2.2.0` (Windows) or `pip3 install Pillow mapbox-vector-tile==2.2.0` (Linux)
 - Check that `lib\hud_renderer.py` exists
 
 ### "Configured clips root path doesn't exist"

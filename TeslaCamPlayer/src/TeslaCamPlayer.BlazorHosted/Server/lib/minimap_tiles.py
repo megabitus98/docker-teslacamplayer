@@ -21,6 +21,10 @@ REQUEST_RETRIES = 1
 USER_AGENT = "TeslaCamPlayer/0.5.1 minimap-export"
 WEB_MERCATOR_LATITUDE_LIMIT = 85.05112878
 ROAD_LAYERS = ("transportation", "transportation_name")
+MAX_ROUTE_TILES = 128
+MAX_TILE_BYTES = 5 * 1024 * 1024
+MAX_TILEJSON_BYTES = 256 * 1024
+MAX_ROAD_FEATURES = 100_000
 
 
 @dataclass(frozen=True, order=True)
@@ -166,16 +170,27 @@ def preflight_route_tiles(
     route_points: Sequence[object],
     cache_directory: str,
     tilejson_url: str = TILEJSON_URL,
-    loader: Callable[[str, float], bytes] | None = None,
+    loader: Callable[[str, float, int], bytes] | None = None,
 ) -> TilePreflightResult:
     """Resolve, download, and decode every required tile or return one safe fallback."""
     fetch = loader or _load_url
     tiles = sorted(route_to_tiles(route_points, TILE_ZOOM, padding=1))
     if not tiles:
         return TilePreflightResult(False, [], 0, "No usable GPS route for minimap")
+    if len(tiles) > MAX_ROUTE_TILES:
+        return TilePreflightResult(
+            False,
+            [],
+            len(tiles),
+            f"Route requires {len(tiles)} tiles, above the {MAX_ROUTE_TILES} tile limit",
+        )
 
     try:
-        tilejson_raw = fetch(tilejson_url, REQUEST_TIMEOUT_SECONDS)
+        tilejson_raw = fetch(
+            tilejson_url,
+            REQUEST_TIMEOUT_SECONDS,
+            MAX_TILEJSON_BYTES,
+        )
         if isinstance(tilejson_raw, str):
             tilejson_raw = tilejson_raw.encode("utf-8")
         tilejson = json.loads(tilejson_raw)
@@ -193,14 +208,14 @@ def preflight_route_tiles(
 
     os.makedirs(cache_directory, exist_ok=True)
     started = time.monotonic()
-    fetched: dict[TileKey, bytes] = {}
-
     def load_tile(tile: TileKey) -> tuple[TileKey, bytes]:
         path = os.path.join(
             cache_directory,
             f"{tile.zoom}_{tile.x}_{tile.y}.pbf",
         )
         if os.path.isfile(path):
+            if os.path.getsize(path) > MAX_TILE_BYTES:
+                raise ValueError("cached tile exceeds size limit")
             with open(path, "rb") as tile_file:
                 return tile, tile_file.read()
 
@@ -212,9 +227,11 @@ def preflight_route_tiles(
         last_error: Exception | None = None
         for _attempt in range(REQUEST_RETRIES + 1):
             try:
-                content = fetch(url, REQUEST_TIMEOUT_SECONDS)
+                content = fetch(url, REQUEST_TIMEOUT_SECONDS, MAX_TILE_BYTES)
                 if isinstance(content, str):
                     content = content.encode("latin1")
+                if len(content) > MAX_TILE_BYTES:
+                    raise ValueError("tile response exceeds size limit")
                 with open(path, "wb") as tile_file:
                     tile_file.write(content)
                 return tile, content
@@ -222,23 +239,29 @@ def preflight_route_tiles(
                 last_error = error
         raise last_error or OSError("tile request failed")
 
+    executor = ThreadPoolExecutor(max_workers=4)
+    futures = [executor.submit(load_tile, tile) for tile in tiles]
+    features: list[RoadFeature] = []
+    loaded_count = 0
     try:
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [executor.submit(load_tile, tile) for tile in tiles]
-            for future in as_completed(futures):
-                tile, content = future.result()
-                fetched[tile] = content
-
-        features: list[RoadFeature] = []
-        for tile in tiles:
-            features.extend(decode_transportation_tile(fetched[tile], tile))
+        for future in as_completed(futures):
+            tile, content = future.result()
+            features.extend(decode_transportation_tile(content, tile))
+            loaded_count += 1
+            if len(features) > MAX_ROAD_FEATURES:
+                raise ValueError("decoded road feature limit exceeded")
     except Exception as error:
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
         return TilePreflightResult(
             False,
             [],
-            len(fetched),
+            loaded_count,
             f"Vector tile preflight failed ({type(error).__name__})",
         )
+    else:
+        executor.shutdown(wait=True)
 
     elapsed_ms = int(round((time.monotonic() - started) * 1000))
     return TilePreflightResult(
@@ -249,7 +272,9 @@ def preflight_route_tiles(
     )
 
 
-def _load_url(url: str, timeout: float) -> bytes:
+def _load_url(url: str, timeout: float, maximum_bytes: int) -> bytes:
+    if maximum_bytes < 0:
+        raise ValueError("response size limit must be non-negative")
     request = urllib.request.Request(
         url,
         headers={
@@ -258,7 +283,19 @@ def _load_url(url: str, timeout: float) -> bytes:
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+        raw_length = response.headers.get("Content-Length")
+        if raw_length is not None:
+            try:
+                content_length = int(raw_length)
+            except (TypeError, ValueError):
+                content_length = None
+            if content_length is not None and content_length > maximum_bytes:
+                raise ValueError("response exceeds size limit")
+
+        content = response.read(maximum_bytes + 1)
+        if len(content) > maximum_bytes:
+            raise ValueError("response exceeds size limit")
+        return content
 
 
 def _geometry_lines(geometry: dict) -> list[list[list[float]]]:

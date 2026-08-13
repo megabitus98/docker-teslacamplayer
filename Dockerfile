@@ -34,7 +34,7 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then export RID=${RID_PREFIX}-x64; else expo
       ${TESLACAMPLAYER_VERSION:+/p:AssemblyVersion=${TESLACAMPLAYER_VERSION}}
 
 ######## builder: Node (Debian) ########
-FROM node:20-bullseye-slim AS client-build
+FROM node:22-bullseye-slim AS client-build
 WORKDIR /src/TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client
 
 # Deterministic, CI-friendly install
@@ -44,8 +44,10 @@ RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 # Build client assets
 COPY TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client/ ./
 RUN npx gulp default
-# Copy only the contents of wwwroot/css into /client-static/css (avoid nested css/css)
-RUN mkdir -p /client-static/css && cp -r wwwroot/css/. /client-static/css/
+# Preserve generated CSS and the ignored MapLibre runtime in a clean image build.
+RUN mkdir -p /client-static/css /client-static/lib/maplibre-gl && \
+    cp -r wwwroot/css/. /client-static/css/ && \
+    cp -r wwwroot/lib/maplibre-gl/. /client-static/lib/maplibre-gl/
 
 ######## runtime: keep linuxserver base (Ubuntu noble amd64) ########
 FROM ghcr.io/imagegenius/baseimage-ubuntu:noble
@@ -71,6 +73,7 @@ RUN apt-get update && \
 # Copy published server + client CSS
 COPY --from=dotnet-builder /tmp/publish/ /app/teslacamplayer/
 COPY --from=client-build   /client-static/css/ /app/teslacamplayer/wwwroot/css/
+COPY --from=client-build   /client-static/lib/ /app/teslacamplayer/wwwroot/lib/
 
 # Copy HUD rendering scripts
 COPY TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Server/lib/ /app/teslacamplayer/lib/

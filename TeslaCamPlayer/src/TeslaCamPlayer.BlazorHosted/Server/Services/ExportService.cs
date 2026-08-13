@@ -287,8 +287,17 @@ public class ExportService : IExportService
             // path is a black filler: it keeps every camera the same length as the output even when a
             // camera is missing from a segment or the recording has a hole, which xstack otherwise
             // papers over by freezing that tile on its last frame.
+            var camerasForChunking = request.OrderedCameras.Distinct().ToList();
+            var needsFrontTelemetry = request.IncludeMinimap ||
+                                      request.IncludeSeiHud ||
+                                      request.IncludeLocationOverlay;
+            if (needsFrontTelemetry && !camerasForChunking.Contains(Cameras.Front))
+            {
+                camerasForChunking.Add(Cameras.Front);
+            }
+
             var byCamera = new Dictionary<Cameras, List<Chunk>>();
-            foreach (var cam in request.OrderedCameras)
+            foreach (var cam in camerasForChunking)
             {
                 byCamera[cam] = new();
             }
@@ -297,7 +306,7 @@ public class ExportService : IExportService
             {
                 var interval = intervals[intervalIndex];
 
-                foreach (var cam in request.OrderedCameras)
+                foreach (var cam in camerasForChunking)
                 {
                     var cursor = interval.StartTimeUtc;
 
@@ -378,14 +387,12 @@ public class ExportService : IExportService
 
             // Determine output resolution and grid
             var visibleCamCount = request.OrderedCameras.Count;
-            var cols = Math.Max(1, request.GridColumns);
-            var rows = (int)Math.Ceiling((double)visibleCamCount / cols);
-
+            var cols = Math.Clamp(request.GridColumns, 1, Math.Max(1, visibleCamCount));
             int outW = request.Width ?? 1920;
             int outH = request.Height ?? 1080;
-
-            int cellW = outW / cols;
-            int cellH = outH / rows;
+            var gridLayout = ExportGridLayout.Create(outW, outH, visibleCamCount, cols);
+            var cellW = gridLayout.CellWidth;
+            var cellH = gridLayout.CellHeight;
 
             // Chip look mirroring the UI tile labels (dark pill, white text). Labels sit top-left
             // per tile: the canvas bottom corners belong to the location and timestamp overlays.
@@ -485,9 +492,18 @@ public class ExportService : IExportService
                 filter.Append(camOutputs[0]).Append("copy[stacked_tmp]");
             }
 
+            var stackedInput = "stacked_tmp";
+            if (gridLayout.RequiresPadding)
+            {
+                filter.Append(';')
+                      .Append("[stacked_tmp]")
+                      .Append($"pad={outW}:{outH}:0:0:color=black[stacked_canvas]");
+                stackedInput = "stacked_canvas";
+            }
+
             // Force constant frame rate for precise sync
             filter.Append(';')
-                  .Append("[stacked_tmp]")
+                  .Append('[').Append(stackedInput).Append(']')
                   .Append("fps=30,setpts=N/(30*TB)")
                   .Append("[stacked]");
 
@@ -507,7 +523,7 @@ public class ExportService : IExportService
             bool wantsLocationOverlay = overlayPlan.RenderLegacyLocation;
             bool wantsMinimap = overlayPlan.RenderMinimap;
             bool wantsSeiHud = overlayPlan.RenderSeiHud;
-            bool willUsePythonHud = (wantsSeiHud || wantsLocationOverlay || wantsMinimap) && hasFrontCamera;
+            bool willUsePythonHud = wantsSeiHud || wantsLocationOverlay || wantsMinimap;
 
             Log.Information(
                 "Export overlays: Minimap={Minimap}, LegacyLocation={LegacyLocation}, SeiHud={SeiHud}, hasFrontCamera={HasFrontCamera}, willUsePythonHud={WillUsePythonHud}",
@@ -586,6 +602,7 @@ public class ExportService : IExportService
                 var exportDurationSeconds = ExportTiming.HudDurationSeconds(totalSeconds, maxChunks, seiFrameRate);
                 List<SeiMetadata> hudFrames = null;
                 var hudFramesContainSei = false;
+                var routeHistoryResetSeconds = new List<double>();
 
                 // Find front camera segment info for SEI extraction using MP4 frame timing
                 if (hasFrontCamera)
@@ -604,6 +621,7 @@ public class ExportService : IExportService
                     var seiCache = new Dictionary<string, List<SeiMetadata>>(StringComparer.OrdinalIgnoreCase);
 
                     double cumulativeExportSeconds = 0;
+                    var routeResetTracker = new ExportRouteResetTracker(seiFrameRate);
                     ulong? lastFrameSeqNo = null;
                     double? lastLat = null, lastLon = null;
                     float? lastSpeed = null;
@@ -617,6 +635,13 @@ public class ExportService : IExportService
                         // future `continue` cannot skip it. ChunkOutputSeconds accounts for ffmpeg emitting whole frames.
                         try
                         {
+                            var resetSeconds = routeResetTracker.BeginChunk(segment.IntervalIndex);
+                            if (resetSeconds.HasValue)
+                            {
+                                routeHistoryResetSeconds.Add(resetSeconds.Value);
+                            }
+                            cumulativeExportSeconds = routeResetTracker.ElapsedSeconds;
+
                             // A seam between intervals is an expected discontinuity, not a fault — drop the
                             // running continuity state so the diagnostics below stay meaningful.
                             if (segment.IntervalIndex != lastIntervalIndex)
@@ -631,6 +656,7 @@ public class ExportService : IExportService
                             // Black filler occupies output time but carries no telemetry
                             if (segment.IsFiller)
                             {
+                                seiTimeline.Add((cumulativeExportSeconds, null));
                                 continue;
                             }
 
@@ -643,6 +669,7 @@ public class ExportService : IExportService
 
                             if (timeline == null)
                             {
+                                seiTimeline.Add((cumulativeExportSeconds, null));
                                 Log.Warning("Failed to extract MP4 timing for {Path}, skipping SEI extraction", segment.Path);
                                 continue;
                             }
@@ -656,6 +683,7 @@ public class ExportService : IExportService
 
                             if (allMessages.Count == 0)
                             {
+                                seiTimeline.Add((cumulativeExportSeconds, null));
                                 Log.Warning("No SEI metadata found in front segment {Path}", segment.Path);
                                 continue;
                             }
@@ -798,7 +826,8 @@ public class ExportService : IExportService
                         }
                         finally
                         {
-                            cumulativeExportSeconds += ExportTiming.ChunkOutputSeconds(segment.Duration, seiFrameRate);
+                            routeResetTracker.Advance(segment.Duration);
+                            cumulativeExportSeconds = routeResetTracker.ElapsedSeconds;
                             segmentIndex++;
                         }
                     }
@@ -810,7 +839,10 @@ public class ExportService : IExportService
                     if (seiTimeline.Count > 0 && overlayPlan.ResampleSei)
                     {
                         // Both the telemetry HUD and minimap need frame-aligned telemetry.
-                        var resampledSeiMessages = ResampleSeiMessages(seiTimeline, seiFrameRate, exportDurationSeconds);
+                        var resampledSeiMessages = ExportTelemetryResampler.Resample(
+                            seiTimeline,
+                            seiFrameRate,
+                            exportDurationSeconds);
                         var timelineDurationSeconds = Math.Max(0, seiTimeline[seiTimeline.Count - 1].timeSeconds - seiTimeline[0].timeSeconds);
                         var resampledDurationSeconds = resampledSeiMessages.Count / seiFrameRate;
 
@@ -851,8 +883,9 @@ public class ExportService : IExportService
                     wantsMinimap = false;
                     wantsLocationOverlay = true;
                     Log.Warning(
-                        "Minimap requested for export {JobId}, but no usable front-camera telemetry was found; using the legacy location overlay",
-                        jobId);
+                        "Minimap requested for export {JobId}, but no usable front-camera telemetry was found; legacy fallback enabled={FallbackEnabled}",
+                        jobId,
+                        wantsLocationOverlay);
                 }
 
                 // If location overlay is requested but we have no SEI frames, synthesize placeholder frames so GPS from event.json is still shown
@@ -882,7 +915,7 @@ public class ExportService : IExportService
                         var route = ExportMinimapRouteBuilder.Build(
                             hudFrames,
                             seiFrameRate,
-                            overlayPlan.RouteHistoryResetSeconds,
+                            routeHistoryResetSeconds,
                             locationStreetCity);
 
                         if (route.Points.Count == 0)
@@ -890,8 +923,9 @@ public class ExportService : IExportService
                             wantsMinimap = false;
                             wantsLocationOverlay = true;
                             Log.Warning(
-                                "Minimap route for export {JobId} contained no valid GPS points; using the legacy location overlay",
-                                jobId);
+                                "Minimap route for export {JobId} contained no valid GPS points; legacy fallback enabled={FallbackEnabled}",
+                                jobId,
+                                wantsLocationOverlay);
                         }
                         else
                         {
@@ -909,16 +943,11 @@ public class ExportService : IExportService
                         }
                     }
 
-                    // Pass location data only if overlay is enabled
+                    // Keep the configured location available to Python so a permitted minimap
+                    // preflight fallback has the same content as the legacy location overlay.
                     var streetCity = wantsLocationOverlay || wantsMinimap ? locationStreetCity : null;
-                    double? lat = null;
-                    double? lon = null;
-
-                    if (wantsLocationOverlay && !hudFramesContainSei)
-                    {
-                        lat = eventLat;
-                        lon = eventLon;
-                    }
+                    double? lat = wantsLocationOverlay || wantsMinimap ? eventLat : null;
+                    double? lon = wantsLocationOverlay || wantsMinimap ? eventLon : null;
 
                     Log.Information(
                         "[LOCATION DEBUG] Passing to HUD renderer: streetCity={StreetCity}, lat={Lat}, lon={Lon}, renderLocationOverlay={RenderLocationOverlay}",
@@ -935,6 +964,7 @@ public class ExportService : IExportService
                             UseMph = useMph,
                             RenderSeiHud = wantsSeiHud,
                             RenderLocationOverlay = wantsLocationOverlay,
+                            AllowLocationFallback = request.IncludeMinimap,
                             RenderMinimap = wantsMinimap,
                             LocationStreetCity = streetCity,
                             FallbackLatitude = lat,
@@ -994,24 +1024,36 @@ public class ExportService : IExportService
                 // Codec / container options
                 AddCodecArgs(full, request, enc);
 
-                // Embed metadata: creation_time and simple title/comment with event time
+                // Embed export provenance and the map credits required by the minimap source.
                 try
                 {
                     var eventTime = clip.Event?.Timestamp ?? start;
                     var utc = eventTime.ToUniversalTime().ToString("o");
                     AddArg(full, "-metadata", "title=TeslaCamPlayer Export");
 
-                    // Build comment with EventTimeUTC, Location, and EventPath
-                    var commentParts = new List<string> { $"EventTimeUTC={utc}" };
+                    // Keep event metadata machine-readable even when the comment is reserved for
+                    // the exact map attribution required by Revision 11.
+                    var eventMetadataParts = new List<string> { $"EventTimeUTC={utc}" };
                     if (!string.IsNullOrWhiteSpace(locationDescription))
                     {
-                        commentParts.Add($"Location={locationDescription}");
+                        eventMetadataParts.Add($"Location={locationDescription}");
                     }
                     if (!string.IsNullOrWhiteSpace(request.ClipDirectoryPath))
                     {
-                        commentParts.Add($"EventPath={request.ClipDirectoryPath}");
+                        eventMetadataParts.Add($"EventPath={request.ClipDirectoryPath}");
                     }
-                    AddArg(full, "-metadata", $"comment={string.Join("; ", commentParts)}");
+                    var eventMetadata = string.Join("; ", eventMetadataParts);
+                    AddArg(full, "-metadata", $"description={eventMetadata}");
+
+                    if (request.IncludeMinimap)
+                    {
+                        AddArg(full, "-metadata", "copyright=© OpenMapTiles © OpenStreetMap contributors");
+                        AddArg(full, "-metadata", "comment=Map tiles from OpenFreeMap; https://www.openstreetmap.org/copyright");
+                    }
+                    else
+                    {
+                        AddArg(full, "-metadata", $"comment={eventMetadata}");
+                    }
 
                     AddArg(full, "-metadata", $"creation_time={utc}");
                 }
@@ -1202,54 +1244,6 @@ public class ExportService : IExportService
         };
     }
 
-    private static List<SeiMetadata> ResampleSeiMessages(
-        List<(double timeSeconds, SeiMetadata message)> timeline,
-        double targetFrameRate,
-        double expectedDurationSeconds)
-    {
-        var result = new List<SeiMetadata>();
-
-        if (timeline == null || timeline.Count == 0 || targetFrameRate <= 0)
-        {
-            return result;
-        }
-
-        timeline.Sort((a, b) => a.timeSeconds.CompareTo(b.timeSeconds));
-
-        var frameCount = Math.Max(1, (int)Math.Ceiling(expectedDurationSeconds * targetFrameRate));
-        var frameDuration = 1.0 / targetFrameRate;
-
-        int idx = 0;
-        for (int i = 0; i < frameCount; i++)
-        {
-            var targetTime = i * frameDuration;
-
-            while (idx + 1 < timeline.Count && timeline[idx + 1].timeSeconds <= targetTime)
-            {
-                idx++;
-            }
-
-            var chosen = timeline[idx].message;
-
-            // If current entry is null, try to grab the next non-null message
-            if (chosen == null)
-            {
-                for (int j = idx + 1; j < timeline.Count; j++)
-                {
-                    if (timeline[j].message != null)
-                    {
-                        chosen = timeline[j].message;
-                        break;
-                    }
-                }
-            }
-
-            result.Add(chosen);
-        }
-
-        return result;
-    }
-
     private static void AddArg(List<string> argv, string name, string value)
     {
         argv.Add(name);
@@ -1310,9 +1304,9 @@ public class ExportService : IExportService
             psi.ArgumentList.Add("error");
             psi.ArgumentList.Add("-hide_banner");
             psi.ArgumentList.Add("-show_entries");
-            psi.ArgumentList.Add("format_tags=comment");
+            psi.ArgumentList.Add("format_tags=comment,description");
             psi.ArgumentList.Add("-of");
-            psi.ArgumentList.Add("default=noprint_wrappers=1:nokey=1");
+            psi.ArgumentList.Add("json");
             psi.ArgumentList.Add(path);
 
             using var process = Process.Start(psi);
@@ -1326,12 +1320,35 @@ public class ExportService : IExportService
             if (process.ExitCode != 0)
                 return (null, null);
 
-            var comment = stdout.Trim();
-            if (string.IsNullOrWhiteSpace(comment))
+            if (string.IsNullOrWhiteSpace(stdout))
                 return (null, null);
 
-            // Parse metadata from comment format: "EventTimeUTC=...; Location=...; EventPath=..."
-            var parts = comment.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            using var document = JsonDocument.Parse(stdout);
+            if (!document.RootElement.TryGetProperty("format", out var format) ||
+                !format.TryGetProperty("tags", out var tags))
+            {
+                return (null, null);
+            }
+
+            // New minimap exports reserve comment for map attribution and keep event metadata in
+            // description. Reading comment as a fallback preserves compatibility with old exports.
+            string metadata = null;
+            if (tags.TryGetProperty("description", out var descriptionTag))
+            {
+                metadata = descriptionTag.GetString();
+            }
+            if (string.IsNullOrWhiteSpace(metadata) &&
+                tags.TryGetProperty("comment", out var commentTag))
+            {
+                metadata = commentTag.GetString();
+            }
+            if (string.IsNullOrWhiteSpace(metadata))
+            {
+                return (null, null);
+            }
+
+            // Parse metadata format: "EventTimeUTC=...; Location=...; EventPath=..."
+            var parts = metadata.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
             string location = null;
             string eventPath = null;
 

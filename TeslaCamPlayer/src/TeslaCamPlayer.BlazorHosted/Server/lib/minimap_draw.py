@@ -26,6 +26,8 @@ DRIVABLE_ROAD_CLASSES = MAJOR_ROAD_CLASSES | {
     "residential",
     "living_street",
 }
+MAX_ROUTE_EDGES_PER_FRAME = 1024
+ROUTE_GEOMETRY_QUANTIZATION_PIXELS = 1.5
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,23 @@ class RoutePoint:
     world: tuple[float, float]
 
 
+@dataclass(frozen=True)
+class IndexedRouteEdge:
+    segment_index: int
+    source_edge_index: int
+    latest_seconds: float
+    before_world: tuple[float, float]
+    after_world: tuple[float, float]
+    bounds: tuple[float, float, float, float]
+
+
+@dataclass
+class RouteEdgeLevel:
+    edges: list[IndexedRouteEdge]
+    grid: dict[tuple[int, int], list[int]]
+    oversized_edges: list[int]
+
+
 def minimap_diameter(frame_height: int, theme: dict | None = None) -> int:
     disc = (theme or {}).get("disc") or {}
     ratio = float(disc.get("exportHeightRatio", 0.2))
@@ -59,9 +78,13 @@ def north_badge_position(
     diameter: float,
     bearing_degrees: float,
     radius_ratio: float = 0.91,
+    badge_radius: float = 0,
 ) -> tuple[float, float]:
     """Position north on the bezel at -bearing while map heading stays up."""
-    radius = diameter * 0.5 * radius_ratio
+    radius = min(
+        diameter * 0.5 * radius_ratio,
+        max(0.0, diameter * 0.5 - badge_radius - 1),
+    )
     angle = math.radians(-90.0 - bearing_degrees)
     center = diameter * 0.5
     return center + math.cos(angle) * radius, center + math.sin(angle) * radius
@@ -83,6 +106,15 @@ def route_history_opacity(
     if history_seconds <= 0 or age_seconds >= history_seconds:
         return 0.0
     return maximum_opacity * max(0.0, 1.0 - max(0.0, age_seconds) / history_seconds)
+
+
+def maximum_cross_street_labels(diameter: int, configured_maximum: int) -> int:
+    """Keep text readable by reducing density instead of shrinking below 8 px."""
+    if diameter < 145:
+        return min(1, max(0, configured_maximum))
+    if diameter < 190:
+        return min(2, max(0, configured_maximum))
+    return max(0, configured_maximum)
 
 
 def select_cross_street_labels(
@@ -158,6 +190,30 @@ class MinimapRenderer:
         self.road_features = list(road_features or [])
         self.route = _parse_route(route_document)
         self.route_seconds = [point.seconds for point in self.route]
+        self.route_segment_starts = [0] if self.route else []
+        self.route_segment_starts.extend(
+            index
+            for index, point in enumerate(self.route[1:], start=1)
+            if point.break_before
+        )
+        self.route_segment_start_seconds = [
+            self.route[index].seconds for index in self.route_segment_starts
+        ]
+        self.route_break_seconds = [
+            point.seconds for point in self.route if point.break_before
+        ]
+        self.route_edge_levels: list[RouteEdgeLevel] = []
+        draw_size = self.diameter * SUPERSAMPLE
+        world_pixels = (
+            256.0
+            * (2 ** int(self.theme.get("virtualZoom", 15)))
+            * SUPERSAMPLE
+        )
+        self.route_grid_cell_size = max(1e-9, (draw_size * 0.75) / world_pixels)
+        self.road_feature_grid: dict[tuple[int, int], list[int]] = {}
+        self.oversized_road_features: list[int] = []
+        self._build_road_spatial_index()
+        self._build_route_spatial_index()
         self.fallback_location = str(
             (route_document or {}).get("fallbackLocation")
             or (route_document or {}).get("FallbackLocation")
@@ -169,29 +225,43 @@ class MinimapRenderer:
         self.current_street = self.fallback_street
         self.pending_street: str | None = None
         self.pending_street_since = 0.0
+        self.last_elapsed_seconds: float | None = None
 
     def render(self, frame_index: int, telemetry: dict | None) -> Image.Image:
-        elapsed_seconds = frame_index / self.frame_rate
-        current = self._route_at(elapsed_seconds)
-        if current is None:
-            return Image.new(
-                "RGBA",
-                (self.frame_width, self.frame_height),
-                (0, 0, 0, 0),
-            )
-
-        speed = _pick_number(telemetry, "vehicleSpeedMps", "speedMps", default=0.0)
-        raw_heading = _pick_number(telemetry, "heading", "headingDeg", default=current.heading)
-        self._update_camera(current.world, raw_heading, speed)
-
-        local_disc, current_street = self._draw_disc(elapsed_seconds, current)
-        self._update_current_street(current_street, elapsed_seconds)
-
         frame = Image.new(
             "RGBA",
             (self.frame_width, self.frame_height),
             (0, 0, 0, 0),
         )
+        return self.render_into(frame, frame_index, telemetry)
+
+    def render_into(
+        self,
+        frame: Image.Image,
+        frame_index: int,
+        telemetry: dict | None,
+    ) -> Image.Image:
+        """Composite the minimap into an existing full-frame RGBA image."""
+        if frame.mode != "RGBA" or frame.size != (self.frame_width, self.frame_height):
+            raise ValueError("destination must be an RGBA image matching the render size")
+
+        if telemetry is None:
+            return frame
+
+        elapsed_seconds = frame_index / self.frame_rate
+        current = self._route_at(elapsed_seconds)
+        if current is None:
+            return frame
+
+        discontinuity = self._crossed_route_break(elapsed_seconds)
+        speed = _pick_number(telemetry, "vehicleSpeedMps", "speedMps", default=0.0)
+        raw_heading = _pick_number(telemetry, "heading", "headingDeg", default=current.heading)
+        self._update_camera(current.world, raw_heading, speed, snap=discontinuity)
+
+        local_disc, current_street = self._draw_disc(elapsed_seconds, current)
+        self._update_current_street(current_street, elapsed_seconds, force=discontinuity)
+        self.last_elapsed_seconds = elapsed_seconds
+
         plate_height = max(24, int(round(self.diameter * 0.135)))
         margin = max(10, int(round(self.frame_height * 0.018)))
         x = margin
@@ -211,13 +281,14 @@ class MinimapRenderer:
         target_world: tuple[float, float],
         target_bearing: float,
         speed: float,
+        snap: bool = False,
     ) -> None:
         smoothing = self.theme.get("smoothing") or {}
         frame_ms = 1000.0 / self.frame_rate
         center_ms = max(1.0, float(smoothing.get("centerMilliseconds", 180)))
         bearing_ms = max(1.0, float(smoothing.get("bearingMilliseconds", 300)))
 
-        if self.center_world is None:
+        if snap or self.center_world is None:
             self.center_world = target_world
         else:
             alpha = 1.0 - math.exp(-frame_ms / center_ms)
@@ -229,7 +300,7 @@ class MinimapRenderer:
         freeze_below = float(
             smoothing.get("freezeBearingBelowMetresPerSecond", 1)
         )
-        if self.bearing is None:
+        if snap or self.bearing is None:
             self.bearing = target_bearing % 360.0
         elif speed >= freeze_below:
             alpha = 1.0 - math.exp(-frame_ms / bearing_ms)
@@ -307,18 +378,56 @@ class MinimapRenderer:
             return []
         world_pixels = 256.0 * (2 ** int(self.theme.get("virtualZoom", 15))) * SUPERSAMPLE
         world_radius = (draw_size * 0.75) / world_pixels
-        min_x = center[0] - world_radius
-        max_x = center[0] + world_radius
         min_y = center[1] - world_radius
         max_y = center[1] + world_radius
+        cell_size = self.route_grid_cell_size
+        min_cell_y = math.floor(min_y / cell_size)
+        max_cell_y = math.floor(max_y / cell_size)
+        candidates = set(self.oversized_road_features)
+        query_bounds = []
+        for shifted_center_x in (center[0] - 1.0, center[0], center[0] + 1.0):
+            min_x = shifted_center_x - world_radius
+            max_x = shifted_center_x + world_radius
+            query_bounds.append((min_x, min_y, max_x, max_y))
+            min_cell_x = math.floor(min_x / cell_size)
+            max_cell_x = math.floor(max_x / cell_size)
+            for cell_x in range(min_cell_x, max_cell_x + 1):
+                for cell_y in range(min_cell_y, max_cell_y + 1):
+                    candidates.update(
+                        self.road_feature_grid.get((cell_x, cell_y), ())
+                    )
         return [
-            feature
-            for feature in self.road_features
-            if feature.bounds[2] >= min_x
-            and feature.bounds[0] <= max_x
-            and feature.bounds[3] >= min_y
-            and feature.bounds[1] <= max_y
+            self.road_features[index]
+            for index in candidates
+            if any(
+                self.road_features[index].bounds[2] >= query[0]
+                and self.road_features[index].bounds[0] <= query[2]
+                and self.road_features[index].bounds[3] >= query[1]
+                and self.road_features[index].bounds[1] <= query[3]
+                for query in query_bounds
+            )
         ]
+
+    def _build_road_spatial_index(self) -> None:
+        cell_size = self.route_grid_cell_size
+        for feature_index, feature in enumerate(self.road_features):
+            bounds = feature.bounds
+            min_cell_x = math.floor(bounds[0] / cell_size)
+            max_cell_x = math.floor(bounds[2] / cell_size)
+            min_cell_y = math.floor(bounds[1] / cell_size)
+            max_cell_y = math.floor(bounds[3] / cell_size)
+            cell_count = (
+                (max_cell_x - min_cell_x + 1)
+                * (max_cell_y - min_cell_y + 1)
+            )
+            if cell_count > 256:
+                self.oversized_road_features.append(feature_index)
+                continue
+            for cell_x in range(min_cell_x, max_cell_x + 1):
+                for cell_y in range(min_cell_y, max_cell_y + 1):
+                    self.road_feature_grid.setdefault((cell_x, cell_y), []).append(
+                        feature_index
+                    )
 
     def _draw_roads(
         self,
@@ -363,36 +472,56 @@ class MinimapRenderer:
         )
         history_seconds = float(route_theme.get("historySeconds", 8))
         history_maximum = float(route_theme.get("historyMaximumOpacity", 0.72))
+        edge_indices = self._visible_route_edge_indices(
+            elapsed_seconds,
+            draw_size,
+            history_seconds,
+        )
 
-        for before, after in zip(self.route, self.route[1:]):
-            if after.break_before:
-                continue
-            if after.seconds < elapsed_seconds - history_seconds:
-                continue
-            if before.seconds > elapsed_seconds + 30:
-                break
+        for edge in edge_indices:
+            draw.line(
+                (
+                    self._project(edge.before_world, draw_size),
+                    self._project(edge.after_world, draw_size),
+                ),
+                fill=route_color,
+                width=route_width,
+            )
 
-            start = self._project(before.world, draw_size)
-            end = self._project(after.world, draw_size)
+        segment_start, segment_end = self._active_segment_indices(elapsed_seconds)
+        history_point = bisect.bisect_left(
+            self.route_seconds,
+            elapsed_seconds - history_seconds,
+            lo=segment_start,
+            hi=segment_end,
+        )
+        first_history_edge = max(segment_start, history_point - 1)
+        current_point = bisect.bisect_right(
+            self.route_seconds,
+            elapsed_seconds,
+            lo=segment_start,
+            hi=segment_end,
+        )
+        for edge_index in range(first_history_edge, min(segment_end - 1, current_point)):
+            before = self.route[edge_index]
+            after = self.route[edge_index + 1]
             midpoint_seconds = (before.seconds + after.seconds) / 2
             if midpoint_seconds >= elapsed_seconds:
+                continue
+            opacity = route_history_opacity(
+                elapsed_seconds - midpoint_seconds,
+                history_seconds,
+                history_maximum,
+            )
+            if opacity > 0:
                 draw.line(
-                    (start, end),
-                    fill=route_color,
-                    width=route_width,
+                    (
+                        self._project(before.world, draw_size),
+                        self._project(after.world, draw_size),
+                    ),
+                    fill=(255, 255, 255, int(round(255 * opacity))),
+                    width=max(2, route_width - max(1, int(round(scale)))),
                 )
-            else:
-                opacity = route_history_opacity(
-                    elapsed_seconds - midpoint_seconds,
-                    history_seconds,
-                    history_maximum,
-                )
-                if opacity > 0:
-                    draw.line(
-                        (start, end),
-                        fill=(255, 255, 255, int(round(255 * opacity))),
-                        width=max(2, route_width - max(1, int(round(scale)))),
-                    )
 
     def _street_candidates(
         self,
@@ -447,12 +576,15 @@ class MinimapRenderer:
         selected = select_cross_street_labels(
             candidates,
             abbreviate_street_name(current_street),
-            int(label_theme.get("maximumCrossStreets", 3)),
+            maximum_cross_street_labels(
+                self.diameter,
+                int(label_theme.get("maximumCrossStreets", 3)),
+            ),
             draw_size / 2,
             float(label_theme.get("anchorMaximumRadius", 0.82)),
         )
         font_size = max(
-            9,
+            8 * SUPERSAMPLE,
             int(round(float(label_theme.get("fontSizePixels", 9.5)) * scale)),
         )
         font = _load_font(font_size, bold=False)
@@ -465,9 +597,26 @@ class MinimapRenderer:
             int(round(float(label_theme.get("haloWidthPixels", 1.8)) * scale)),
         )
 
+        accepted_bounds: list[tuple[int, int, int, int]] = []
+        center = draw_size / 2
+        vehicle_clearance = draw_size * 0.16
+        north_radius = max(11, int(round(13 * scale)))
+        north_x, north_y = north_badge_position(
+            draw_size,
+            self.bearing or 0,
+            badge_radius=north_radius,
+        )
+        north_bounds = (
+            int(north_x - north_radius - 3),
+            int(north_y - north_radius - 3),
+            int(north_x + north_radius + 3),
+            int(north_y + north_radius + 3),
+        )
+
         for candidate in selected:
+            label_layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
             _draw_rotated_text(
-                image,
+                label_layer,
                 candidate.name,
                 candidate.anchor,
                 candidate.angle,
@@ -476,6 +625,19 @@ class MinimapRenderer:
                 halo_color,
                 halo_width,
             )
+            bounds = label_layer.getbbox()
+            if bounds is None:
+                continue
+            if _bounds_intersect(bounds, north_bounds):
+                continue
+            if _bounds_intersect_circle(bounds, (center, center), vehicle_clearance):
+                continue
+            if any(_bounds_intersect(bounds, previous) for previous in accepted_bounds):
+                continue
+            if not _bounds_fit_radial_safe_area(bounds, center, draw_size * 0.43):
+                continue
+            image.alpha_composite(label_layer)
+            accepted_bounds.append(bounds)
 
     def _draw_bezel(self, image: Image.Image, draw_size: int, scale: float) -> None:
         draw = ImageDraw.Draw(image)
@@ -510,8 +672,12 @@ class MinimapRenderer:
                 width=max(1, int(round(scale))),
             )
 
-        north_x, north_y = north_badge_position(draw_size, self.bearing or 0)
         badge_radius = max(11, int(round(13 * scale)))
+        north_x, north_y = north_badge_position(
+            draw_size,
+            self.bearing or 0,
+            badge_radius=badge_radius,
+        )
         draw.ellipse(
             (
                 north_x - badge_radius,
@@ -600,7 +766,12 @@ class MinimapRenderer:
         self,
         candidate: str | None,
         elapsed_seconds: float,
+        force: bool = False,
     ) -> None:
+        if force:
+            self.current_street = candidate or self.fallback_street
+            self.pending_street = None
+            return
         if not candidate or _street_key(candidate) == _street_key(self.current_street):
             self.pending_street = None
             return
@@ -618,6 +789,199 @@ class MinimapRenderer:
         if elapsed_seconds - self.pending_street_since >= hysteresis_seconds:
             self.current_street = candidate
             self.pending_street = None
+
+    def _crossed_route_break(self, elapsed_seconds: float) -> bool:
+        if self.last_elapsed_seconds is None or elapsed_seconds < self.last_elapsed_seconds:
+            return True
+        next_break = bisect.bisect_right(
+            self.route_break_seconds,
+            self.last_elapsed_seconds + 1e-9,
+        )
+        return (
+            next_break < len(self.route_break_seconds)
+            and self.route_break_seconds[next_break] <= elapsed_seconds + 1e-9
+        )
+
+    def _active_segment_bounds(self, elapsed_seconds: float) -> tuple[float, float]:
+        start_index, end_index = self._active_segment_indices(elapsed_seconds)
+        if start_index >= end_index:
+            return float("-inf"), float("inf")
+        start = self.route[start_index].seconds
+        end = (
+            self.route[end_index].seconds
+            if end_index < len(self.route)
+            else float("inf")
+        )
+        return start, end
+
+    def _active_segment_indices(self, elapsed_seconds: float) -> tuple[int, int]:
+        if not self.route_segment_starts:
+            return 0, 0
+        segment_index = max(
+            0,
+            bisect.bisect_right(
+                self.route_segment_start_seconds,
+                elapsed_seconds + 1e-9,
+            ) - 1,
+        )
+        start = self.route_segment_starts[segment_index]
+        end = (
+            self.route_segment_starts[segment_index + 1]
+            if segment_index + 1 < len(self.route_segment_starts)
+            else len(self.route)
+        )
+        return start, end
+
+    def _build_route_spatial_index(self) -> None:
+        world_pixels = (
+            256.0
+            * (2 ** int(self.theme.get("virtualZoom", 15)))
+            * SUPERSAMPLE
+        )
+        quantum = ROUTE_GEOMETRY_QUANTIZATION_PIXELS / world_pixels
+        while True:
+            level = self._build_route_edge_level(quantum)
+            self.route_edge_levels.append(level)
+            if len(level.edges) <= MAX_ROUTE_EDGES_PER_FRAME:
+                break
+            quantum *= 2
+
+    def _build_route_edge_level(self, quantum: float) -> RouteEdgeLevel:
+        cell_size = self.route_grid_cell_size
+        unique_edges: dict[tuple[int, ...], IndexedRouteEdge] = {}
+        segment_index = 0
+        for edge_index, (before, after) in enumerate(zip(self.route, self.route[1:])):
+            if after.break_before:
+                segment_index += 1
+                continue
+            before_x, before_y = before.world
+            after_x = before_x + _wrapped_world_delta(after.world[0], before_x)
+            after_y = after.world[1]
+            before_key = (
+                round(before_x / quantum),
+                round(before_y / quantum),
+            )
+            after_key = (
+                round(after_x / quantum),
+                round(after_y / quantum),
+            )
+            if before_key == after_key:
+                continue
+            first_key, second_key = sorted((before_key, after_key))
+            before_world = (before_key[0] * quantum, before_key[1] * quantum)
+            after_world = (after_key[0] * quantum, after_key[1] * quantum)
+            bounds = (
+                min(before_world[0], after_world[0]),
+                min(before_world[1], after_world[1]),
+                max(before_world[0], after_world[0]),
+                max(before_world[1], after_world[1]),
+            )
+            unique_edges[(segment_index, *first_key, *second_key)] = IndexedRouteEdge(
+                segment_index=segment_index,
+                source_edge_index=edge_index,
+                latest_seconds=after.seconds,
+                before_world=before_world,
+                after_world=after_world,
+                bounds=bounds,
+            )
+
+        edges = list(unique_edges.values())
+        grid: dict[tuple[int, int], list[int]] = {}
+        oversized_edges: list[int] = []
+        for indexed_edge, edge in enumerate(edges):
+            bounds = edge.bounds
+            min_cell_x = math.floor(bounds[0] / cell_size)
+            max_cell_x = math.floor(bounds[2] / cell_size)
+            min_cell_y = math.floor(bounds[1] / cell_size)
+            max_cell_y = math.floor(bounds[3] / cell_size)
+            cell_count = (
+                (max_cell_x - min_cell_x + 1)
+                * (max_cell_y - min_cell_y + 1)
+            )
+            if cell_count > 256:
+                oversized_edges.append(indexed_edge)
+                continue
+            for cell_x in range(min_cell_x, max_cell_x + 1):
+                for cell_y in range(min_cell_y, max_cell_y + 1):
+                    grid.setdefault((cell_x, cell_y), []).append(
+                        indexed_edge
+                    )
+        return RouteEdgeLevel(edges, grid, oversized_edges)
+
+    def _visible_route_edge_indices(
+        self,
+        elapsed_seconds: float,
+        draw_size: int,
+        history_seconds: float,
+    ) -> list[IndexedRouteEdge]:
+        if self.center_world is None or len(self.route) < 2:
+            return []
+        segment_start, segment_end = self._active_segment_indices(elapsed_seconds)
+        if segment_end - segment_start < 2:
+            return []
+        active_segment = max(
+            0,
+            bisect.bisect_right(self.route_segment_starts, segment_start) - 1,
+        )
+        world_pixels = (
+            256.0
+            * (2 ** int(self.theme.get("virtualZoom", 15)))
+            * SUPERSAMPLE
+        )
+        world_radius = (draw_size * 0.75) / world_pixels
+        center_x, center_y = self.center_world
+        cell_size = self.route_grid_cell_size
+        query_bounds: list[tuple[float, float, float, float]] = []
+        for shifted_center_x in (center_x - 1.0, center_x, center_x + 1.0):
+            min_x = shifted_center_x - world_radius
+            max_x = shifted_center_x + world_radius
+            query_bounds.append((min_x, center_y - world_radius, max_x, center_y + world_radius))
+
+        for level_index, level in enumerate(self.route_edge_levels):
+            candidates = set(level.oversized_edges)
+            for query in query_bounds:
+                min_cell_x = math.floor(query[0] / cell_size)
+                max_cell_x = math.floor(query[2] / cell_size)
+                min_cell_y = math.floor(query[1] / cell_size)
+                max_cell_y = math.floor(query[3] / cell_size)
+                for cell_x in range(min_cell_x, max_cell_x + 1):
+                    for cell_y in range(min_cell_y, max_cell_y + 1):
+                        candidates.update(level.grid.get((cell_x, cell_y), ()))
+
+            visible = [
+                level.edges[edge_index]
+                for edge_index in candidates
+                if self._route_edge_is_visible(
+                    level.edges[edge_index],
+                    active_segment,
+                    elapsed_seconds,
+                    query_bounds,
+                )
+            ]
+            if (
+                len(visible) <= MAX_ROUTE_EDGES_PER_FRAME
+                or level_index == len(self.route_edge_levels) - 1
+            ):
+                return visible
+        return []
+
+    @staticmethod
+    def _route_edge_is_visible(
+        edge: IndexedRouteEdge,
+        active_segment: int,
+        elapsed_seconds: float,
+        query_bounds: Sequence[tuple[float, float, float, float]],
+    ) -> bool:
+        if edge.segment_index != active_segment or edge.latest_seconds <= elapsed_seconds:
+            return False
+        bounds = edge.bounds
+        return any(
+            bounds[2] >= query[0]
+            and bounds[0] <= query[2]
+            and bounds[3] >= query[1]
+            and bounds[1] <= query[3]
+            for query in query_bounds
+        )
 
     def _route_at(self, seconds: float) -> RoutePoint | None:
         if not self.route:
@@ -806,6 +1170,44 @@ def _draw_rotated_text(
             int(round(anchor[0] - rotated.width / 2)),
             int(round(anchor[1] - rotated.height / 2)),
         ),
+    )
+
+
+def _bounds_intersect(
+    first: tuple[int, int, int, int],
+    second: tuple[int, int, int, int],
+) -> bool:
+    return not (
+        first[2] <= second[0]
+        or first[0] >= second[2]
+        or first[3] <= second[1]
+        or first[1] >= second[3]
+    )
+
+
+def _bounds_intersect_circle(
+    bounds: tuple[int, int, int, int],
+    center: tuple[float, float],
+    radius: float,
+) -> bool:
+    closest_x = min(max(center[0], bounds[0]), bounds[2])
+    closest_y = min(max(center[1], bounds[1]), bounds[3])
+    return math.hypot(closest_x - center[0], closest_y - center[1]) < radius
+
+
+def _bounds_fit_radial_safe_area(
+    bounds: tuple[int, int, int, int],
+    center: float,
+    radius: float,
+) -> bool:
+    return all(
+        math.hypot(x - center, y - center) <= radius
+        for x, y in (
+            (bounds[0], bounds[1]),
+            (bounds[2], bounds[1]),
+            (bounds[0], bounds[3]),
+            (bounds[2], bounds[3]),
+        )
     )
 
 

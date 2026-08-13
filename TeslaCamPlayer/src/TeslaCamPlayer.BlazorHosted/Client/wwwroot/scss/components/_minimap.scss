@@ -3,7 +3,7 @@
     left: clamp(10px, 1.4vw, 18px);
     bottom: clamp(10px, 1.4vw, 18px);
     z-index: 150;
-    width: var(--minimap-size, clamp(172px, 16vw, 215px));
+    width: clamp(96px, min(12vw, 22vh), 148px);
     pointer-events: none;
     color: rgba(255, 255, 255, 0.94);
     font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -12,6 +12,13 @@
     &[hidden] {
         display: none;
     }
+}
+
+.sei-minimap-overlay.is-fullscreen-mode {
+    width: var(
+        --minimap-fullscreen-size,
+        clamp(112px, min(16vw, 28vh), 215px)
+    );
 }
 
 .sei-minimap {
@@ -101,6 +108,8 @@
 
 .sei-minimap__north {
     position: absolute;
+    left: 50%;
+    top: 14px;
     width: 24px;
     height: 24px;
     display: grid;
@@ -204,8 +213,13 @@
 }
 
 @media (max-width: 720px), (max-height: 560px) {
-    .sei-minimap-overlay {
-        --minimap-size: 172px !important;
+    .sei-minimap__plate {
+        min-height: 22px;
+        padding: 4px 8px;
+    }
+
+    .sei-minimap__street {
+        font-size: 10px;
     }
 }
 

@@ -55,9 +55,15 @@ public static class ExportOverlayPlanner
     {
         if (includeMinimap)
         {
-            return tilesAvailable && hasFrontTelemetry
-                ? ExportMapOverlay.Minimap
-                : ExportMapOverlay.LegacyLocation;
+            if (tilesAvailable && hasFrontTelemetry)
+            {
+                return ExportMapOverlay.Minimap;
+            }
+
+            // A requested minimap always degrades to the legacy location box.
+            // IncludeLocationOverlay controls the normal, non-minimap mode; it
+            // is not permission to leave a failed minimap request blank.
+            return ExportMapOverlay.LegacyLocation;
         }
 
         return includeLocationOverlay

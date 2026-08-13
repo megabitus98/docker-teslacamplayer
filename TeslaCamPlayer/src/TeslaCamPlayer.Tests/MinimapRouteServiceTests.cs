@@ -40,6 +40,52 @@ public sealed class MinimapRouteServiceTests
     }
 
     [Fact]
+    public async Task Route_NormalTeslaFileSeam_DoesNotResetHistory()
+    {
+        var start = new DateTime(2026, 6, 20, 14, 11, 15, DateTimeKind.Local);
+        var first = CreateSegment(start, start.AddSeconds(59.6), "first-front.mp4");
+        var second = CreateSegment(start.AddSeconds(61), start.AddSeconds(120), "second-front.mp4");
+        var parser = new FakeSeiParserService
+        {
+            ["first-front.mp4"] = Telemetry(44.4000, 26.2000, 90, 2),
+            ["second-front.mp4"] = Telemetry(44.4001, 26.2001, 91, 2)
+        };
+        var timing = new FakeMp4TimingService
+        {
+            ["first-front.mp4"] = Timeline(0, 59_500),
+            ["second-front.mp4"] = Timeline(0, 58_900)
+        };
+
+        var result = await CreateService(parser, timing)
+            .BuildRouteAsync(CreateClip(first, second));
+
+        Assert.DoesNotContain(result.Points.Skip(1), point => point.BreakBefore);
+    }
+
+    [Fact]
+    public async Task Route_ActualMultiSecondGap_ResetsHistory()
+    {
+        var start = DateTime.UtcNow;
+        var first = CreateSegment(start, start.AddSeconds(10), "first-front.mp4");
+        var second = CreateSegment(start.AddSeconds(13), start.AddSeconds(20), "second-front.mp4");
+        var parser = new FakeSeiParserService
+        {
+            ["first-front.mp4"] = Telemetry(44.4000, 26.2000, 90, 2),
+            ["second-front.mp4"] = Telemetry(44.4001, 26.2001, 91, 2)
+        };
+        var timing = new FakeMp4TimingService
+        {
+            ["first-front.mp4"] = Timeline(0, 9_900),
+            ["second-front.mp4"] = Timeline(0, 6_900)
+        };
+
+        var result = await CreateService(parser, timing)
+            .BuildRouteAsync(CreateClip(first, second));
+
+        Assert.True(result.Points.First(point => point.Seconds >= 13).BreakBefore);
+    }
+
+    [Fact]
     public async Task Route_MissingFrontSegment_SetsBreakBefore()
     {
         var start = DateTime.UtcNow;

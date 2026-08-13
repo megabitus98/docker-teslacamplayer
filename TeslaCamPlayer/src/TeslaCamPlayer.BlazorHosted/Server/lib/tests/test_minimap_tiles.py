@@ -1,10 +1,15 @@
 import tempfile
 import unittest
+from unittest import mock
 
 import mapbox_vector_tile
 
 from minimap_tiles import (
+    MAX_ROUTE_TILES,
+    MAX_TILE_BYTES,
+    MAX_TILEJSON_BYTES,
     TileKey,
+    _load_url,
     decode_transportation_tile,
     lonlat_to_world,
     preflight_route_tiles,
@@ -87,7 +92,7 @@ class MinimapTileTests(unittest.TestCase):
         self.assertAlmostEqual(latitude, result_latitude, places=7)
 
     def test_tile_failure_falls_back(self):
-        def failing_loader(_url, _timeout):
+        def failing_loader(_url, _timeout, _maximum_bytes):
             raise OSError("network unavailable")
 
         with tempfile.TemporaryDirectory() as cache_dir:
@@ -101,6 +106,69 @@ class MinimapTileTests(unittest.TestCase):
         self.assertEqual([], result.features)
         self.assertIn("TileJSON", result.reason)
         self.assertNotIn("44.411", result.reason)
+
+    def test_oversized_route_falls_back_before_network_work(self):
+        network_calls = 0
+
+        def unexpected_loader(_url, _timeout, _maximum_bytes):
+            nonlocal network_calls
+            network_calls += 1
+            raise AssertionError("network should not be used for an oversized route")
+
+        # Widely spaced points guarantee more than the bounded z14 tile budget.
+        route = [
+            {"latitude": 0.5, "longitude": -170 + index * 5}
+            for index in range(69)
+        ]
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            result = preflight_route_tiles(route, cache_dir, loader=unexpected_loader)
+
+        self.assertFalse(result.available)
+        self.assertGreater(result.tile_count, MAX_ROUTE_TILES)
+        self.assertIn("tile limit", result.reason)
+        self.assertEqual(0, network_calls)
+
+    def test_network_loader_rejects_declared_oversize_without_reading_body(self):
+        response = _FakeResponse(b"ignored", content_length=MAX_TILE_BYTES + 1)
+
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                _load_url("https://example.invalid/tile.pbf", 1, MAX_TILE_BYTES)
+
+        self.assertEqual([], response.read_sizes)
+
+    def test_network_loader_reads_at_most_limit_plus_one(self):
+        response = _FakeResponse(b"x" * (MAX_TILEJSON_BYTES + 1))
+
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                _load_url(
+                    "https://example.invalid/tiles.json",
+                    1,
+                    MAX_TILEJSON_BYTES,
+                )
+
+        self.assertEqual([MAX_TILEJSON_BYTES + 1], response.read_sizes)
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, content_length: int | None = None):
+        self.body = body
+        self.headers = {}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+        self.read_sizes: list[int] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size: int = -1):
+        self.read_sizes.append(size)
+        return self.body if size < 0 else self.body[:size]
 
 
 if __name__ == "__main__":

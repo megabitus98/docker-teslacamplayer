@@ -2,9 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
     abbreviateStreet,
+    buildAheadGeoJson,
+    buildHistoryGeoJson,
+    buildRouteIndex,
     interpolateRoutePoint,
     northBadgePosition,
+    maximumLabelCount,
     selectLabelAnchors,
+    shouldStartMinimap,
     smoothHeading,
     splitRouteSegments,
     updateCurrentStreet
@@ -88,4 +93,162 @@ test("labelAnchors_outer18pct_excluded", () => {
     ], { currentStreet: "Current", maximumRadius: 0.82 });
 
     assert.deepEqual(anchors.map(anchor => anchor.name), ["Inside"]);
+});
+
+test("labelDensity_smallDiscs_hideLabelsInsteadOfShrinkingThem", () => {
+    assert.equal(maximumLabelCount(112, 3), 1);
+    assert.equal(maximumLabelCount(158, 3), 2);
+    assert.equal(maximumLabelCount(215, 3), 3);
+});
+
+test("mapStartup_waitsForRouteAndRetriesOnlyWhenExplicitlyRequested", () => {
+    assert.equal(shouldStartMinimap({ visible: true, routePointCount: 0 }), false);
+    assert.equal(shouldStartMinimap({ visible: true, routePointCount: 1 }), true);
+    assert.equal(shouldStartMinimap({
+        visible: true,
+        routePointCount: 1,
+        failed: true,
+        routeChanged: false
+    }), false);
+    assert.equal(shouldStartMinimap({
+        visible: true,
+        routePointCount: 1,
+        failed: true,
+        routeChanged: true
+    }), true);
+    assert.equal(shouldStartMinimap({
+        visible: true,
+        routePointCount: 1,
+        failed: true,
+        retryRequested: true
+    }), true);
+});
+
+test("routeAhead_includesRemainingCurrentSegmentWithoutCrossingBreak", () => {
+    const first = [
+        { seconds: 0, latitude: 44, longitude: 26 },
+        { seconds: 20, latitude: 44.1, longitude: 26.1 },
+        { seconds: 40, latitude: 44.2, longitude: 26.2 }
+    ];
+    const disjoint = [
+        { seconds: 50, latitude: 45, longitude: 27, breakBefore: true },
+        { seconds: 60, latitude: 45.1, longitude: 27.1 }
+    ];
+
+    const result = buildAheadGeoJson([first, disjoint], 5);
+    const coordinates = result.features[0].geometry.coordinates;
+
+    assert.equal(result.features.length, 1);
+    assert.equal(coordinates.at(-1)[0], 26.2);
+    assert.equal(coordinates.at(-1)[1], 44.2);
+    assert.ok(coordinates.every(([longitude]) => longitude < 27));
+});
+
+test("routeAhead_longRouteOnlySubmitsGeometryIntersectingViewport", () => {
+    const points = Array.from({ length: 14_400 }, (_, index) => ({
+        seconds: index / 4,
+        latitude: 44,
+        longitude: 26 + index * 0.00005,
+        breakBefore: index === 0
+    }));
+    const index = buildRouteIndex(splitRouteSegments(points));
+
+    const result = buildAheadGeoJson(index, 0, {
+        west: 25.999,
+        east: 26.003,
+        south: 43.999,
+        north: 44.001
+    });
+    const submittedCoordinates = result.features.reduce(
+        (count, feature) => count + feature.geometry.coordinates.length,
+        0);
+
+    assert.ok(result.features.length > 0);
+    assert.ok(submittedCoordinates < 200,
+        `expected viewport-sized payload, received ${submittedCoordinates} coordinates`);
+    assert.ok(result.features.flatMap(feature => feature.geometry.coordinates)
+        .every(([longitude]) => longitude <= 26.0031));
+});
+
+test("routeHistory_longRouteUsesBinaryTimeWindow", () => {
+    const points = Array.from({ length: 14_400 }, (_, index) => ({
+        seconds: index / 4,
+        latitude: 44,
+        longitude: 26 + index * 0.00005,
+        breakBefore: index === 0
+    }));
+    const index = buildRouteIndex(splitRouteSegments(points));
+
+    const result = buildHistoryGeoJson(index, 3_000, 8);
+    const coordinates = result.features[0].geometry.coordinates;
+
+    assert.ok(coordinates.length >= 2);
+    assert.ok(coordinates.length <= 35,
+        `expected only the eight-second history window, received ${coordinates.length}`);
+});
+
+test("routeAhead_hourOfLocalLoopsHasBoundedDisplayGeometry", () => {
+    const points = Array.from({ length: 14_400 }, (_, index) => {
+        const angle = (index % 120) * Math.PI * 2 / 120;
+        return {
+            seconds: index / 4,
+            latitude: 44 + Math.sin(angle) * 0.001,
+            longitude: 26 + Math.cos(angle) * 0.001,
+            breakBefore: index === 0
+        };
+    });
+    const index = buildRouteIndex(splitRouteSegments(points));
+
+    const result = buildAheadGeoJson(index, 0, {
+        west: 25.998,
+        east: 26.002,
+        south: 43.998,
+        north: 44.002
+    });
+    const submittedCoordinates = result.features.reduce(
+        (count, feature) => count + feature.geometry.coordinates.length,
+        0);
+
+    assert.ok(result.features.length > 0);
+    assert.ok(submittedCoordinates <= 2_048,
+        `expected display-bounded loop geometry, received ${submittedCoordinates}`);
+});
+
+test("routeAhead_jitteredLocalLoopsStayConnectedAndBounded", () => {
+    const points = Array.from({ length: 14_400 }, (_, index) => {
+        const angle = (index % 120) * Math.PI * 2 / 120;
+        const jitter = Math.sin(index * 12.9898) * 0.00007;
+        return {
+            seconds: index / 4,
+            latitude: 44 + Math.sin(angle) * 0.001 + jitter,
+            longitude: 26 + Math.cos(angle) * 0.001 + jitter,
+            breakBefore: index === 0
+        };
+    });
+    const index = buildRouteIndex(splitRouteSegments(points));
+
+    const result = buildAheadGeoJson(index, 0, {
+        west: 25.998,
+        east: 26.002,
+        south: 43.998,
+        north: 44.002
+    });
+    const geometry = result.features[0]?.geometry;
+    const lines = geometry?.type === "MultiLineString"
+        ? geometry.coordinates
+        : [geometry?.coordinates ?? []];
+    const coordinateCount = lines.reduce((count, line) => count + line.length, 0);
+    const endpointCounts = new Map();
+    for (const line of lines) {
+        for (const endpoint of [line[0], line.at(-1)]) {
+            const key = endpoint?.join(",");
+            endpointCounts.set(key, (endpointCounts.get(key) ?? 0) + 1);
+        }
+    }
+
+    assert.equal(result.features.length, 1);
+    assert.ok(coordinateCount <= 2_049,
+        `expected bounded connected graph, received ${coordinateCount} coordinates`);
+    assert.equal(lines.length, 1,
+        "expected one continuous local-route graph rather than sampled dashlets");
 });

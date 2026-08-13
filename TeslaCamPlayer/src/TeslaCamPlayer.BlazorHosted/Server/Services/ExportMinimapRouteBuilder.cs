@@ -46,7 +46,7 @@ public static class ExportMinimapRouteBuilder
             }
 
             var frame = frames[frameIndex];
-            if (!IsValidCoordinate(frame?.LatitudeDeg, frame?.LongitudeDeg))
+            if (frame is null || !IsValidCoordinate(frame.LatitudeDeg, frame.LongitudeDeg))
             {
                 breakBeforeNext = true;
                 continue;
@@ -74,7 +74,11 @@ public static class ExportMinimapRouteBuilder
         var finalFrameIndex = frames.Count - 1;
         if (finalFrameIndex % stride != 0)
         {
-            AddFinalPoint(result, frames[finalFrameIndex], finalFrameIndex / frameRate);
+            AddFinalPoint(
+                result,
+                frames[finalFrameIndex],
+                finalFrameIndex / frameRate,
+                breakBeforeNext);
         }
 
         return result;
@@ -83,9 +87,10 @@ public static class ExportMinimapRouteBuilder
     private static void AddFinalPoint(
         MinimapRouteResponse result,
         SeiMetadata frame,
-        double seconds)
+        double seconds,
+        bool breakBefore)
     {
-        if (!IsValidCoordinate(frame?.LatitudeDeg, frame?.LongitudeDeg))
+        if (frame is null || !IsValidCoordinate(frame.LatitudeDeg, frame.LongitudeDeg))
         {
             return;
         }
@@ -97,7 +102,7 @@ public static class ExportMinimapRouteBuilder
             Latitude = frame.LatitudeDeg,
             Longitude = frame.LongitudeDeg,
             Heading = NormalizeHeading(frame.HeadingDeg, previous?.Heading ?? 0),
-            BreakBefore = previous == null ||
+            BreakBefore = breakBefore || previous == null ||
                           IsImplausibleJump(
                               previous,
                               frame.LatitudeDeg,
