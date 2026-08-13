@@ -689,6 +689,7 @@ def main():
                     route_document,
                     preflight.features,
                     theme,
+                    show_coordinates=args.show_minimap_coordinates,
                 )
             else:
                 args.enable_location_overlay = args.allow_location_fallback

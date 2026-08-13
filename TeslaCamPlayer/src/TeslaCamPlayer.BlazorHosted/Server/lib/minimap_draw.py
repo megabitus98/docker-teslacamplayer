@@ -181,11 +181,13 @@ class MinimapRenderer:
         route_document: dict,
         road_features: Sequence[RoadFeature],
         theme: dict | None = None,
+        show_coordinates: bool = False,
     ):
         self.frame_width = frame_width
         self.frame_height = frame_height
         self.frame_rate = frame_rate if frame_rate > 0 else 30.0
         self.theme = theme or load_theme()
+        self.show_coordinates = bool(show_coordinates)
         self.diameter = minimap_diameter(frame_height, self.theme)
         self.road_features = list(road_features or [])
         self.route = _parse_route(route_document)
@@ -225,7 +227,8 @@ class MinimapRenderer:
         self.current_street = self.fallback_street
         self.pending_street: str | None = None
         self.pending_street_since = 0.0
-        self.last_elapsed_seconds: float | None = None
+        self.last_route_seconds: float | None = None
+        self.history_floor_seconds = float("-inf")
 
     def render(self, frame_index: int, telemetry: dict | None) -> Image.Image:
         frame = Image.new(
@@ -248,21 +251,55 @@ class MinimapRenderer:
         if telemetry is None:
             return frame
 
-        elapsed_seconds = frame_index / self.frame_rate
-        current = self._route_at(elapsed_seconds)
+        output_seconds = frame_index / self.frame_rate
+        route_seconds = _pick_number(
+            telemetry,
+            "routeSeconds",
+            "RouteSeconds",
+            default=output_seconds,
+        )
+        if route_seconds is None or not math.isfinite(route_seconds):
+            route_seconds = output_seconds
+
+        current = self._route_at(route_seconds)
         if current is None:
             return frame
 
-        discontinuity = self._crossed_route_break(elapsed_seconds)
+        explicit_discontinuity = (
+            telemetry.get("routeDiscontinuity") is True
+            or telemetry.get("RouteDiscontinuity") is True
+        )
+        clock_discontinuity = (
+            self.last_route_seconds is not None
+            and (
+                route_seconds < self.last_route_seconds
+                or route_seconds - self.last_route_seconds
+                > max(0.25, 3.0 / self.frame_rate)
+            )
+        )
+        discontinuity = (
+            explicit_discontinuity
+            or clock_discontinuity
+            or self._crossed_route_break(route_seconds)
+        )
+        if discontinuity:
+            self.history_floor_seconds = route_seconds
+
         speed = _pick_number(telemetry, "vehicleSpeedMps", "speedMps", default=0.0)
         raw_heading = _pick_number(telemetry, "heading", "headingDeg", default=current.heading)
         self._update_camera(current.world, raw_heading, speed, snap=discontinuity)
 
-        local_disc, current_street = self._draw_disc(elapsed_seconds, current)
-        self._update_current_street(current_street, elapsed_seconds, force=discontinuity)
-        self.last_elapsed_seconds = elapsed_seconds
+        local_disc, current_street = self._draw_disc(route_seconds, current)
+        self._update_current_street(current_street, route_seconds, force=discontinuity)
+        self.last_route_seconds = route_seconds
 
-        plate_height = max(24, int(round(self.diameter * 0.135)))
+        coordinate_text = self._coordinate_text(telemetry)
+        single_line_height = max(24, int(round(self.diameter * 0.135)))
+        plate_height = (
+            max(single_line_height + 14, int(round(self.diameter * 0.22)))
+            if coordinate_text
+            else single_line_height
+        )
         margin = max(10, int(round(self.frame_height * 0.018)))
         x = margin
         y = self.frame_height - self.diameter - plate_height - margin * 2
@@ -273,6 +310,7 @@ class MinimapRenderer:
             max(margin, y) + self.diameter + max(4, margin // 3),
             self.diameter,
             plate_height,
+            coordinate_text,
         )
         return frame
 
@@ -489,9 +527,13 @@ class MinimapRenderer:
             )
 
         segment_start, segment_end = self._active_segment_indices(elapsed_seconds)
+        history_start_seconds = max(
+            elapsed_seconds - history_seconds,
+            self.history_floor_seconds,
+        )
         history_point = bisect.bisect_left(
             self.route_seconds,
-            elapsed_seconds - history_seconds,
+            history_start_seconds,
             lo=segment_start,
             hi=segment_end,
         )
@@ -735,13 +777,19 @@ class MinimapRenderer:
         y: int,
         width: int,
         height: int,
+        coordinate_text: str | None = None,
     ) -> None:
         street = self.current_street or self.fallback_street
         if not street:
             return
         draw = ImageDraw.Draw(frame)
-        plate_width = int(round(width * 0.94))
+        width_ratio = 1.18 if coordinate_text else 0.94
+        plate_width = min(
+            max(1, frame.width - 2),
+            int(round(width * width_ratio)),
+        )
         plate_x = x + (width - plate_width) // 2
+        plate_x = max(1, min(plate_x, frame.width - plate_width - 1))
         draw.rounded_rectangle(
             (plate_x, y, plate_x + plate_width, y + height),
             radius=max(6, height // 3),
@@ -749,18 +797,63 @@ class MinimapRenderer:
             outline=(255, 255, 255, 65),
             width=1,
         )
-        font = _fitting_font(
-            street,
-            max(10, int(round(height * 0.46))),
-            plate_width - 18,
-        )
-        _center_text(
-            draw,
-            (plate_x + plate_width / 2, y + height / 2),
-            street,
-            font,
-            (255, 255, 255, 235),
-        )
+        if coordinate_text:
+            street_font = _fitting_font(
+                street,
+                max(9, int(round(height * 0.31))),
+                plate_width - 16,
+            )
+            coordinate_font = _fitting_font(
+                coordinate_text,
+                max(7, int(round(height * 0.22))),
+                plate_width - 12,
+                bold=False,
+                minimum_size=7,
+            )
+            _center_text(
+                draw,
+                (plate_x + plate_width / 2, y + height * 0.34),
+                street,
+                street_font,
+                (255, 255, 255, 235),
+            )
+            _center_text(
+                draw,
+                (plate_x + plate_width / 2, y + height * 0.72),
+                coordinate_text,
+                coordinate_font,
+                (255, 255, 255, 185),
+            )
+        else:
+            font = _fitting_font(
+                street,
+                max(10, int(round(height * 0.46))),
+                plate_width - 18,
+            )
+            _center_text(
+                draw,
+                (plate_x + plate_width / 2, y + height / 2),
+                street,
+                font,
+                (255, 255, 255, 235),
+            )
+
+    def _coordinate_text(self, telemetry: dict | None) -> str | None:
+        if not self.show_coordinates or telemetry is None:
+            return None
+        latitude = _pick_number(telemetry, "latitude", "Latitude")
+        longitude = _pick_number(telemetry, "longitude", "Longitude")
+        if (
+            latitude is None
+            or longitude is None
+            or not math.isfinite(latitude)
+            or not math.isfinite(longitude)
+            or not (-85.05113 <= latitude <= 85.05113)
+            or not (-180 <= longitude <= 180)
+            or (latitude == 0 and longitude == 0)
+        ):
+            return None
+        return f"{latitude:.5f}, {longitude:.5f}"
 
     def _update_current_street(
         self,
@@ -791,11 +884,11 @@ class MinimapRenderer:
             self.pending_street = None
 
     def _crossed_route_break(self, elapsed_seconds: float) -> bool:
-        if self.last_elapsed_seconds is None or elapsed_seconds < self.last_elapsed_seconds:
+        if self.last_route_seconds is None or elapsed_seconds < self.last_route_seconds:
             return True
         next_break = bisect.bisect_right(
             self.route_break_seconds,
-            self.last_elapsed_seconds + 1e-9,
+            self.last_route_seconds + 1e-9,
         )
         return (
             next_break < len(self.route_break_seconds)
@@ -1275,13 +1368,20 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def _fitting_font(text: str, start_size: int, maximum_width: int) -> ImageFont.ImageFont:
-    for size in range(start_size, 7, -1):
-        font = _load_font(size, bold=True)
+def _fitting_font(
+    text: str,
+    start_size: int,
+    maximum_width: int,
+    bold: bool = True,
+    minimum_size: int = 8,
+) -> ImageFont.ImageFont:
+    minimum_size = max(1, minimum_size)
+    for size in range(start_size, minimum_size - 1, -1):
+        font = _load_font(size, bold=bold)
         box = font.getbbox(text)
         if box[2] - box[0] <= maximum_width:
             return font
-    return _load_font(8, bold=True)
+    return _load_font(minimum_size, bold=bold)
 
 
 def _center_text(

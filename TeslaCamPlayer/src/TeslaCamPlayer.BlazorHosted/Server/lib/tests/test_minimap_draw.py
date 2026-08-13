@@ -226,6 +226,101 @@ class MinimapDrawTests(unittest.TestCase):
         self.assertEqual(renderer.route[1].world, renderer.center_world)
         self.assertEqual(180, renderer.bearing)
 
+    def test_route_seconds_selects_full_event_position_beyond_export_duration(self):
+        route = {
+            "points": [
+                point(0, 44.4100, 26.1600, 0, True),
+                point(120, 44.4200, 26.1700, 90),
+                point(240, 44.4300, 26.1800, 180),
+            ]
+        }
+        renderer = MinimapRenderer(1280, 720, 30, route, [])
+        data = telemetry(44.4200, 26.1700, 90)
+        data["routeSeconds"] = 120
+
+        renderer.render(0, data)
+
+        self.assertEqual(renderer.route[1].world, renderer.center_world)
+
+    def test_explicit_export_cut_snaps_camera_and_resets_history_floor(self):
+        route = {
+            "points": [
+                point(0, 44.4100, 26.1600, 0, True),
+                point(60, 44.4200, 26.1700, 90),
+                point(120, 44.4300, 26.1800, 180),
+            ]
+        }
+        renderer = MinimapRenderer(1280, 720, 30, route, [])
+        first = telemetry(44.4100, 26.1600, 0)
+        first["routeSeconds"] = 0
+        renderer.render(0, first)
+        cut = telemetry(44.4200, 26.1700, 90)
+        cut.update(routeSeconds=60, routeDiscontinuity=True)
+
+        renderer.render(1, cut)
+
+        self.assertEqual(renderer.route[1].world, renderer.center_world)
+        self.assertEqual(60, renderer.history_floor_seconds)
+
+    def test_coordinate_text_is_default_off_and_formats_five_decimals(self):
+        route = {"points": [point(0, 44.41, 26.16, 0, True)]}
+        renderer = MinimapRenderer(1280, 720, 30, route, [])
+
+        self.assertIsNone(
+            renderer._coordinate_text(telemetry(44.412345, 26.167891, 0))
+        )
+
+        enabled = MinimapRenderer(
+            1280,
+            720,
+            30,
+            route,
+            [],
+            show_coordinates=True,
+        )
+        self.assertEqual(
+            "44.41235, 26.16789",
+            enabled._coordinate_text(telemetry(44.412345, 26.167891, 0)),
+        )
+
+    def test_invalid_current_coordinate_omits_coordinate_line(self):
+        renderer = MinimapRenderer(
+            1280,
+            720,
+            30,
+            {"points": [point(0, 44.41, 26.16, 0, True)]},
+            [],
+            show_coordinates=True,
+        )
+
+        self.assertIsNone(renderer._coordinate_text(telemetry(0, 0, 0)))
+
+    def test_coordinate_plate_changes_render_and_stays_inside_small_frames(self):
+        route = {
+            "points": [point(0, 44.41, 26.16, 0, True)],
+            "fallbackLocation": "Test Street, Test City",
+        }
+        data = telemetry(44.412345, 26.167891, 0)
+        for width, height in ((854, 480), (1280, 720), (1920, 1080)):
+            disabled = MinimapRenderer(width, height, 30, route, [])
+            enabled = MinimapRenderer(
+                width,
+                height,
+                30,
+                route,
+                [],
+                show_coordinates=True,
+            )
+
+            disabled_frame = disabled.render(0, data)
+            enabled_frame = enabled.render(0, data)
+            bounds = enabled_frame.getbbox()
+            margin = max(10, int(round(height * 0.018)))
+
+            self.assertIsNotNone(bounds)
+            self.assertLessEqual(bounds[3], height - margin)
+            self.assertNotEqual(disabled_frame.tobytes(), enabled_frame.tobytes())
+
     def test_missing_telemetry_hides_minimap_instead_of_holding_stale_position(self):
         route = {"points": [point(0, 44.4100, 26.1600, 0, True)]}
         renderer = MinimapRenderer(1280, 720, 30, route, [])
