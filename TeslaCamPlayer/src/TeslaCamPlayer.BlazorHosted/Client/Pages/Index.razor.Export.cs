@@ -15,6 +15,7 @@ public partial class Index
     private bool _exportIncludeTimestamp = true;
     private bool _exportIncludeLabels = true;
     private bool _exportIncludeMinimap = true;
+    private bool _exportIncludeMinimapCoordinates;
     private bool _exportIncludeLocation = true;
     private bool _exportIncludeSeiHud = true;
     private string _exportJobId;
@@ -85,6 +86,7 @@ public partial class Index
             [nameof(ExportSettingsDialog.IncludeTimestamp)] = _exportIncludeTimestamp,
             [nameof(ExportSettingsDialog.IncludeLabels)] = _exportIncludeLabels,
             [nameof(ExportSettingsDialog.IncludeMinimap)] = _exportIncludeMinimap,
+            [nameof(ExportSettingsDialog.IncludeMinimapCoordinates)] = _exportIncludeMinimapCoordinates,
             [nameof(ExportSettingsDialog.IncludeLocation)] = _exportIncludeLocation,
             [nameof(ExportSettingsDialog.IncludeSeiHud)] = _exportIncludeSeiHud,
         };
@@ -109,6 +111,7 @@ public partial class Index
         _exportIncludeTimestamp = res.IncludeTimestamp;
         _exportIncludeLabels = res.IncludeLabels;
         _exportIncludeMinimap = res.IncludeMinimap;
+        _exportIncludeMinimapCoordinates = res.IncludeMinimapCoordinates;
         _exportIncludeLocation = res.IncludeLocation;
         _exportIncludeSeiHud = res.IncludeSeiHud;
 
@@ -163,6 +166,7 @@ public partial class Index
             IncludeTimestamp = _exportIncludeTimestamp,
             IncludeCameraLabels = _exportIncludeLabels,
             IncludeMinimap = _exportIncludeMinimap,
+            IncludeMinimapCoordinates = _exportIncludeMinimap && _exportIncludeMinimapCoordinates,
             IncludeLocationOverlay = _exportIncludeLocation,
             IncludeSeiHud = _exportIncludeSeiHud
         };

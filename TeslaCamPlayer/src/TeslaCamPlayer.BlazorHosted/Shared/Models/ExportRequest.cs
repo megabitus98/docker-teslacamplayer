@@ -28,5 +28,6 @@ public class ExportRequest
     public bool IncludeCameraLabels { get; set; } = true;
     public bool IncludeLocationOverlay { get; set; } = true;
     public bool IncludeMinimap { get; set; } = true;
+    public bool IncludeMinimapCoordinates { get; set; }
     public bool IncludeSeiHud { get; set; } = true;
 }

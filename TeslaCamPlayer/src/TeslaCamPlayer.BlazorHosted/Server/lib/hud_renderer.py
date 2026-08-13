@@ -63,6 +63,11 @@ def parse_args():
     parser.add_argument('--allow-location-fallback', action='store_true', help='Use the location overlay if minimap preflight fails')
     parser.add_argument('--enable-minimap', action='store_true', help='Render the game-style minimap')
     parser.add_argument('--route-json', help='Path to the selected export route JSON')
+    parser.add_argument(
+        '--show-minimap-coordinates',
+        action='store_true',
+        help='Show current GPS coordinates below the minimap street name',
+    )
     return parser.parse_args()
 
 def load_sei_messages(json_path):

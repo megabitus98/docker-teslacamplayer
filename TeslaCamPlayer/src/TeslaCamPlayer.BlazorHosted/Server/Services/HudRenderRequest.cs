@@ -12,6 +12,7 @@ public sealed class HudRenderRequest
     public bool RenderLocationOverlay { get; init; }
     public bool AllowLocationFallback { get; init; }
     public bool RenderMinimap { get; init; }
+    public bool ShowMinimapCoordinates { get; init; }
     public string LocationStreetCity { get; init; }
     public double? FallbackLatitude { get; init; }
     public double? FallbackLongitude { get; init; }

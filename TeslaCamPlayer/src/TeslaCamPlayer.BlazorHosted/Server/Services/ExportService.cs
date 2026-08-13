@@ -966,6 +966,7 @@ public class ExportService : IExportService
                             RenderLocationOverlay = wantsLocationOverlay,
                             AllowLocationFallback = request.IncludeMinimap,
                             RenderMinimap = wantsMinimap,
+                            ShowMinimapCoordinates = wantsMinimap && request.IncludeMinimapCoordinates,
                             LocationStreetCity = streetCity,
                             FallbackLatitude = lat,
                             FallbackLongitude = lon,

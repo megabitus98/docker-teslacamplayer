@@ -208,6 +208,11 @@ public class HudRendererService : IHudRendererService
                 args.Add("--route-json");
                 args.Add(request.RouteJsonPath);
             }
+
+            if (request.ShowMinimapCoordinates)
+            {
+                args.Add("--show-minimap-coordinates");
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(request.LocationStreetCity))
