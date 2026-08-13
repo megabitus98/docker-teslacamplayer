@@ -6,10 +6,9 @@ name: CI
 # after the tag already exists.
 #
 # Both arches are built here for a reason: a toolchain that ships per-arch
-# native binaries can break exactly one of them. The arm64 leg is emulated
-# via QEMU and is the slow one - if that ever becomes painful, narrowing it
-# to `target: dotnet-builder` still covers the compile/codegen stage where
-# those failures happen, at the cost of not assembling the runtime layers.
+# native binaries can break exactly one of them. Each leg runs on GitHub's
+# matching native architecture so the full runtime image is covered without
+# the cost and failure modes of QEMU emulation.
 on:
   pull_request:
   push:
@@ -21,23 +20,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflow-contract:
+    name: Workflow architecture contract
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest tests/test_workflow_architecture.py -v
+
   docker:
     name: Docker build (${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
+            runner: ubuntu-24.04
+            expected_runner_arch: X64
             platform: linux/amd64
             dockerfile: Dockerfile
           - arch: arm64
+            runner: ubuntu-24.04-arm
+            expected_runner_arch: ARM64
             platform: linux/arm64
             dockerfile: Dockerfile.aarch64
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
+      - name: Verify native runner architecture
+        shell: bash
+        run: |
+          actual="${{ runner.arch }}"
+          expected="${{ matrix.expected_runner_arch }}"
+          echo "Runner architecture: ${actual}; expected: ${expected}"
+          test "${actual}" = "${expected}"
+
       - uses: docker/setup-buildx-action@v3
 
       # No registry login and no push: this job only answers "does it build".
