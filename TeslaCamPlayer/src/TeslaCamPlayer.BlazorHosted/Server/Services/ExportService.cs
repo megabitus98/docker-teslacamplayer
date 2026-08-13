@@ -30,6 +30,7 @@ public class ExportService : IExportService
     private readonly IHudRendererService _hudRenderer;
     private readonly IMp4TimingService _mp4Timing;
     private readonly IFfmpegCapabilities _ffmpegCapabilities;
+    private readonly IMinimapRouteService _minimapRouteService;
 
     private readonly ConcurrentDictionary<string, ExportStatus> _status = new();
     private readonly ConcurrentDictionary<string, string> _outputs = new();
@@ -102,7 +103,15 @@ public class ExportService : IExportService
             ErrorMessage = errorMessage
         }, reason ?? state.ToString().ToLowerInvariant());
 
-    public ExportService(ISettingsProvider settingsProvider, IClipsService clipsService, IHubContext<StatusHub> hubContext, ISeiParserService seiParser, IHudRendererService hudRenderer, IMp4TimingService mp4Timing, IFfmpegCapabilities ffmpegCapabilities)
+    public ExportService(
+        ISettingsProvider settingsProvider,
+        IClipsService clipsService,
+        IHubContext<StatusHub> hubContext,
+        ISeiParserService seiParser,
+        IHudRendererService hudRenderer,
+        IMp4TimingService mp4Timing,
+        IFfmpegCapabilities ffmpegCapabilities,
+        IMinimapRouteService minimapRouteService)
     {
         _settingsProvider = settingsProvider;
         _clipsService = clipsService;
@@ -111,6 +120,7 @@ public class ExportService : IExportService
         _hudRenderer = hudRenderer;
         _mp4Timing = mp4Timing;
         _ffmpegCapabilities = ffmpegCapabilities;
+        _minimapRouteService = minimapRouteService;
     }
 
     public Task<string> StartExportAsync(ExportRequest request)
@@ -326,7 +336,8 @@ public class ExportService : IExportService
                             vf.FilePath,
                             (overlapStart - seg.StartDate).TotalSeconds,
                             (overlapEnd - overlapStart).TotalSeconds,
-                            intervalIndex));
+                            intervalIndex,
+                            (seg.StartDate - clip.StartDate).TotalSeconds));
                         cursor = overlapEnd;
                     }
 
@@ -600,14 +611,17 @@ public class ExportService : IExportService
                 // video and still exit 0. Slack of one frame per chunk makes the HUD the shorter input.
                 var maxChunks = byCamera.Values.Select(c => c.Count).DefaultIfEmpty(0).Max();
                 var exportDurationSeconds = ExportTiming.HudDurationSeconds(totalSeconds, maxChunks, seiFrameRate);
-                List<SeiMetadata> hudFrames = null;
+                List<HudTelemetryFrame> hudFrames = null;
                 var hudFramesContainSei = false;
-                var routeHistoryResetSeconds = new List<double>();
 
                 // Find front camera segment info for SEI extraction using MP4 frame timing
                 if (hasFrontCamera)
                 {
-                    var seiTimeline = new List<(double timeSeconds, SeiMetadata message)>();
+                    var seiTimeline = new List<(
+                        double outputSeconds,
+                        SeiMetadata message,
+                        double? routeSeconds,
+                        bool routeDiscontinuity)>();
                     var frontSegments = byCamera[Cameras.Front];
 
                     Log.Information(
@@ -627,6 +641,7 @@ public class ExportService : IExportService
                     float? lastSpeed = null;
                     int segmentIndex = 0;
                     int lastIntervalIndex = -1;
+                    var markNextValidRouteSampleDiscontinuous = true;
 
                     foreach (var segment in frontSegments)
                     {
@@ -638,7 +653,7 @@ public class ExportService : IExportService
                             var resetSeconds = routeResetTracker.BeginChunk(segment.IntervalIndex);
                             if (resetSeconds.HasValue)
                             {
-                                routeHistoryResetSeconds.Add(resetSeconds.Value);
+                                markNextValidRouteSampleDiscontinuous = true;
                             }
                             cumulativeExportSeconds = routeResetTracker.ElapsedSeconds;
 
@@ -646,6 +661,7 @@ public class ExportService : IExportService
                             // running continuity state so the diagnostics below stay meaningful.
                             if (segment.IntervalIndex != lastIntervalIndex)
                             {
+                                markNextValidRouteSampleDiscontinuous = true;
                                 lastFrameSeqNo = null;
                                 lastLat = null;
                                 lastLon = null;
@@ -656,7 +672,8 @@ public class ExportService : IExportService
                             // Black filler occupies output time but carries no telemetry
                             if (segment.IsFiller)
                             {
-                                seiTimeline.Add((cumulativeExportSeconds, null));
+                                seiTimeline.Add((cumulativeExportSeconds, null, null, false));
+                                markNextValidRouteSampleDiscontinuous = true;
                                 continue;
                             }
 
@@ -669,7 +686,8 @@ public class ExportService : IExportService
 
                             if (timeline == null)
                             {
-                                seiTimeline.Add((cumulativeExportSeconds, null));
+                                seiTimeline.Add((cumulativeExportSeconds, null, null, false));
+                                markNextValidRouteSampleDiscontinuous = true;
                                 Log.Warning("Failed to extract MP4 timing for {Path}, skipping SEI extraction", segment.Path);
                                 continue;
                             }
@@ -683,7 +701,8 @@ public class ExportService : IExportService
 
                             if (allMessages.Count == 0)
                             {
-                                seiTimeline.Add((cumulativeExportSeconds, null));
+                                seiTimeline.Add((cumulativeExportSeconds, null, null, false));
+                                markNextValidRouteSampleDiscontinuous = true;
                                 Log.Warning("No SEI metadata found in front segment {Path}", segment.Path);
                                 continue;
                             }
@@ -709,6 +728,7 @@ public class ExportService : IExportService
 
                             if (startFrameIndex < 0 || endFrameIndex < 0)
                             {
+                                markNextValidRouteSampleDiscontinuous = true;
                                 Log.Warning(
                                     "Frame indices not found for SEI extraction: start={StartMs:F2}ms end={EndMs:F2}ms for {Path}",
                                     startMs, endMs, segment.Path);
@@ -722,6 +742,7 @@ public class ExportService : IExportService
 
                             if (endFrameIndex < startFrameIndex)
                             {
+                                markNextValidRouteSampleDiscontinuous = true;
                                 Log.Warning("Invalid frame range for SEI extraction: [{Start}..{End}] for {Path}",
                                     startFrameIndex, endFrameIndex, segment.Path);
                                 continue;
@@ -741,7 +762,15 @@ public class ExportService : IExportService
 
                                 var frameStartMs = timeline.FrameStartsMs[globalFrameIndex];
                                 var exportRelativeSeconds = cumulativeExportSeconds + (Math.Max(0, frameStartMs - startMs) / 1000.0);
-                                seiTimeline.Add((exportRelativeSeconds, segmentSeiMessages[i]));
+                                var routeSeconds = segment.EventStartSeconds.HasValue
+                                    ? segment.EventStartSeconds.Value + frameStartMs / 1000.0
+                                    : (double?)null;
+                                seiTimeline.Add((
+                                    exportRelativeSeconds,
+                                    segmentSeiMessages[i],
+                                    routeSeconds,
+                                    markNextValidRouteSampleDiscontinuous));
+                                markNextValidRouteSampleDiscontinuous = false;
                                 framesAdded++;
                             }
 
@@ -843,7 +872,7 @@ public class ExportService : IExportService
                             seiTimeline,
                             seiFrameRate,
                             exportDurationSeconds);
-                        var timelineDurationSeconds = Math.Max(0, seiTimeline[seiTimeline.Count - 1].timeSeconds - seiTimeline[0].timeSeconds);
+                        var timelineDurationSeconds = Math.Max(0, seiTimeline[seiTimeline.Count - 1].outputSeconds - seiTimeline[0].outputSeconds);
                         var resampledDurationSeconds = resampledSeiMessages.Count / seiFrameRate;
 
                         Log.Information(
@@ -854,7 +883,7 @@ public class ExportService : IExportService
                             timelineDurationSeconds,
                             resampledDurationSeconds);
 
-                        hudFramesContainSei = true;
+                        hudFramesContainSei = resampledSeiMessages.Any(frame => frame.Telemetry != null);
                         hudFrames = resampledSeiMessages;
                     }
                     else
@@ -893,7 +922,7 @@ public class ExportService : IExportService
                 {
                     var placeholderCount = Math.Max(1, (int)Math.Ceiling(exportDurationSeconds * seiFrameRate));
                     hudFrames = Enumerable.Range(0, placeholderCount)
-                                          .Select(_ => (SeiMetadata)null) // null payload -> location only
+                                          .Select(_ => new HudTelemetryFrame(null)) // null payload -> location only
                                           .ToList();
 
                     Log.Information(
@@ -912,13 +941,24 @@ public class ExportService : IExportService
 
                     if (wantsMinimap)
                     {
-                        var route = ExportMinimapRouteBuilder.Build(
-                            hudFrames,
-                            seiFrameRate,
-                            routeHistoryResetSeconds,
-                            locationStreetCity);
+                        MinimapRouteResponse route = null;
+                        try
+                        {
+                            route = await _minimapRouteService.BuildRouteAsync(clip, cancel);
+                        }
+                        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning(
+                                ex,
+                                "Full-event minimap route extraction failed for export {JobId}; using legacy location fallback",
+                                jobId);
+                        }
 
-                        if (route.Points.Count == 0)
+                        if (route?.Points == null || route.Points.Count == 0)
                         {
                             wantsMinimap = false;
                             wantsLocationOverlay = true;
@@ -1191,7 +1231,12 @@ public class ExportService : IExportService
     /// One piece of a camera's output timeline. A null <see cref="Path"/> is a black filler covering
     /// output time the camera has no footage for.
     /// </summary>
-    private sealed record Chunk(string Path, double Start, double Duration, int IntervalIndex)
+    private sealed record Chunk(
+        string Path,
+        double Start,
+        double Duration,
+        int IntervalIndex,
+        double? EventStartSeconds)
     {
         public bool IsFiller => Path == null;
     }
@@ -1200,7 +1245,7 @@ public class ExportService : IExportService
     private static void AddFillerIfGap(List<Chunk> chunks, double gapSeconds, int intervalIndex)
     {
         if (gapSeconds > 0.02)
-            chunks.Add(new Chunk(null, 0, gapSeconds, intervalIndex));
+            chunks.Add(new Chunk(null, 0, gapSeconds, intervalIndex, null));
     }
 
     private static string CameraLabel(Cameras cam)

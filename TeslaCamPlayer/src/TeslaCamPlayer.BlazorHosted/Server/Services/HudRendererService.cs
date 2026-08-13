@@ -30,7 +30,7 @@ public class HudRendererService : IHudRendererService
 #endif
 
     public async Task<string> RenderHudFramesToDirectoryAsync(
-        List<SeiMetadata> seiMessages,
+        List<HudTelemetryFrame> frames,
         HudRenderRequest request,
         CancellationToken cancellationToken)
     {
@@ -43,7 +43,7 @@ public class HudRendererService : IHudRendererService
 
         Log.Information(
             "[LOCATION DEBUG] HudRendererService.RenderHudFramesToDirectoryAsync called: seiMessages={SeiCount}, locationStreetCity={StreetCity}, fallbackLat={Lat}, fallbackLon={Lon}, renderLocationOverlay={RenderLocationOverlay}, renderMinimap={RenderMinimap}, hasLocationData={HasLocationData}",
-            seiMessages?.Count ?? 0,
+            frames?.Count ?? 0,
             request.LocationStreetCity ?? "(null)",
             request.FallbackLatitude?.ToString() ?? "(null)",
             request.FallbackLongitude?.ToString() ?? "(null)",
@@ -51,24 +51,24 @@ public class HudRendererService : IHudRendererService
             request.RenderMinimap,
             hasLocationData);
 
-        if ((seiMessages == null || seiMessages.Count == 0) && !hasLocationData && !request.RenderMinimap)
+        if ((frames == null || frames.Count == 0) && !hasLocationData && !request.RenderMinimap)
         {
             Log.Warning("[LOCATION DEBUG] No SEI messages and no location data to render - returning null");
             return null;
         }
 
         // If no SEI messages but we have location data, create empty list to render location-only overlay
-        if ((seiMessages == null || seiMessages.Count == 0) && hasLocationData)
+        if ((frames == null || frames.Count == 0) && hasLocationData)
         {
             Log.Information("[LOCATION DEBUG] No SEI messages, but rendering location-only overlay");
-            seiMessages = new List<SeiMetadata> { null }; // Single empty frame for location overlay (no HUD telemetry)
+            frames = new List<HudTelemetryFrame> { new(null) }; // Single empty frame for location overlay (no HUD telemetry)
         }
 
-        seiMessages ??= new List<SeiMetadata> { null };
+        frames ??= new List<HudTelemetryFrame> { new(null) };
 
         Log.Information(
             "Starting HUD rendering to directory: {Count} frames, {Width}x{Height}, {FrameRate} FPS, useMph={UseMph}",
-            seiMessages.Count,
+            frames.Count,
             request.Width,
             request.Height,
             request.FrameRate,
@@ -88,7 +88,7 @@ public class HudRendererService : IHudRendererService
         {
             // Serialize SEI messages to JSON file
             seiJsonPath = Path.Combine(tempDir, "sei-messages.json");
-            var seiJson = SerializeSeiMessages(seiMessages);
+            var seiJson = SerializeSeiMessages(frames);
             await File.WriteAllTextAsync(seiJsonPath, seiJson, cancellationToken);
             Log.Debug("Wrote SEI JSON to: {Path}", seiJsonPath);
             request.SeiJsonPath = seiJsonPath;
@@ -246,13 +246,14 @@ public class HudRendererService : IHudRendererService
         return args;
     }
 
-    private string SerializeSeiMessages(List<SeiMetadata> messages)
+    private string SerializeSeiMessages(List<HudTelemetryFrame> frames)
     {
         // Convert SeiMetadata objects to JSON-friendly format
         var jsonArray = new List<object>();
 
-        foreach (var msg in messages)
+        foreach (var frame in frames)
         {
+            var msg = frame.Telemetry;
             if (msg == null)
             {
                 jsonArray.Add(null);
@@ -279,7 +280,9 @@ public class HudRendererService : IHudRendererService
                 autopilotState = msg.AutopilotState.ToString(),
                 latitude = msg.LatitudeDeg,
                 longitude = msg.LongitudeDeg,
-                heading = NormalizeHeading(msg.HeadingDeg)
+                heading = NormalizeHeading(msg.HeadingDeg),
+                routeSeconds = frame.RouteSeconds,
+                routeDiscontinuity = frame.RouteDiscontinuity
             };
 
             jsonArray.Add(obj);
