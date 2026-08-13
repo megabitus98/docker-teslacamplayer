@@ -18,16 +18,17 @@ from minimap_tiles import RoadFeature, lonlat_to_world
 
 
 class MinimapDrawTests(unittest.TestCase):
-    def test_sizing_720p_1080p_4k_bounds(self):
-        self.assertEqual(144, minimap_diameter(720))
-        self.assertEqual(216, minimap_diameter(1080))
-        self.assertEqual(432, minimap_diameter(2160))
-        self.assertEqual(120, minimap_diameter(480))
-        self.assertEqual(432, minimap_diameter(4320))
+    def test_sizing_480p_720p_1080p_4k_bounds(self):
+        self.assertEqual(96, minimap_diameter(480))
+        self.assertEqual(108, minimap_diameter(720))
+        self.assertEqual(162, minimap_diameter(1080))
+        self.assertEqual(324, minimap_diameter(2160))
+        self.assertEqual(324, minimap_diameter(4320))
 
     def test_small_minimaps_reduce_cross_street_density(self):
-        self.assertEqual(1, maximum_cross_street_labels(120, 3))
-        self.assertEqual(1, maximum_cross_street_labels(144, 3))
+        self.assertEqual(1, maximum_cross_street_labels(96, 3))
+        self.assertEqual(1, maximum_cross_street_labels(108, 3))
+        self.assertEqual(2, maximum_cross_street_labels(162, 3))
         self.assertEqual(3, maximum_cross_street_labels(216, 3))
 
     def test_heading_rotation_north_badge(self):

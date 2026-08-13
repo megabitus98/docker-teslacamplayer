@@ -8,9 +8,9 @@
     "maskOpaqueRadius": 0.88,
     "ringColor": "rgba(255,255,255,0.35)",
     "diameterCss": "clamp(112px, min(16vw, 28vh), 215px)",
-    "exportHeightRatio": 0.2,
-    "exportMinimumPixels": 120,
-    "exportMaximumPixels": 432
+    "exportHeightRatio": 0.15,
+    "exportMinimumPixels": 96,
+    "exportMaximumPixels": 324
   },
   "roads": {
     "majorColor": "#ffffff",

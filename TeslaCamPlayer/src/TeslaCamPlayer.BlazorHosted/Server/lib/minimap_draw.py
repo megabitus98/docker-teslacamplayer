@@ -68,9 +68,9 @@ class RouteEdgeLevel:
 
 def minimap_diameter(frame_height: int, theme: dict | None = None) -> int:
     disc = (theme or {}).get("disc") or {}
-    ratio = float(disc.get("exportHeightRatio", 0.2))
-    minimum = int(disc.get("exportMinimumPixels", 120))
-    maximum = int(disc.get("exportMaximumPixels", 432))
+    ratio = float(disc.get("exportHeightRatio", 0.15))
+    minimum = int(disc.get("exportMinimumPixels", 96))
+    maximum = int(disc.get("exportMaximumPixels", 324))
     return max(minimum, min(maximum, int(round(frame_height * ratio))))
 
 
