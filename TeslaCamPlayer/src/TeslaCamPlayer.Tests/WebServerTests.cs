@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR.Client;
 using Xunit;
@@ -117,7 +118,10 @@ public sealed class WebServerTests : IAsyncLifetime
     public async Task TheClient_LooksForAnOldCachedPageBeforeItStarts()
     {
         // Blazor finds this file by its name; what it does is tested in Client/tests/upgrade.test.mjs.
-        Assert.Contains("TeslaCamPlayer.BlazorHosted.Client.lib.module.js", await _client.GetStringAsync("_framework/blazor.boot.json"));
+        // Newer SDKs put a hash into the name, and the page must load it under that one.
+        var name = Regex.Match(await _client.GetStringAsync("_framework/blazor.boot.json"), @"TeslaCamPlayer\.BlazorHosted\.Client\.(\w+\.)?lib\.module\.js");
+        Assert.True(name.Success);
+        Assert.Contains("beforeStart", await _client.GetStringAsync(name.Value));
     }
 
     [Fact]
