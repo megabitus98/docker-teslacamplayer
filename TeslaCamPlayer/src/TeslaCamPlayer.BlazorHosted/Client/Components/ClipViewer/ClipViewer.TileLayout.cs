@@ -116,18 +116,42 @@ public partial class ClipViewer
 
     private string GetTileStyle(TileDefinition tile)
     {
-        if (!IsGridLocked || string.IsNullOrWhiteSpace(tile.GridArea))
-        {
-            return null;
-        }
+        var gridArea = !IsGridLocked || _fullscreenTile == tile.Tile ? null : $"grid-area: {tile.GridArea}; ";
+        var portrait = PortraitTiles();
+        var order = Array.FindIndex(portrait, t => t.Tile == tile.Tile);
 
-        if (_fullscreenTile == tile.Tile)
-        {
-            return null;
-        }
-
-        return $"grid-area: {tile.GridArea};";
+        return order < 0 ? gridArea : $"{gridArea}--portrait-column: {portrait[order].Column}; --portrait-order: {order};";
     }
+
+    private static readonly Tile[] PhoneOrder = [Tile.Front, Tile.LeftPillar, Tile.RightPillar, Tile.LeftRepeater, Tile.RightRepeater, Tile.Back];
+
+    private string PhoneCss(Tile tile)
+        => !IsTileVisible(tile) ? null
+            : tile == PhoneOrder.First(IsTileVisible) ? "is-first"
+            : tile == PhoneOrder.Last(IsTileVisible) ? "is-last"
+            : null;
+
+    /// <summary>
+    /// The visible cameras for a viewer that is higher than wide, as on a phone: the first one over the full width, the
+    /// others below it in pairs, or in a pair and a row of three. The @container rules in _viewer.scss use this.
+    /// </summary>
+    private (Tile Tile, string Column)[] PortraitTiles()
+    {
+        var tiles = PhoneOrder.Where(IsTileVisible).ToArray();
+        string[] columns = tiles.Length switch
+        {
+            2 => ["1 / span 6"],
+            4 => ["1 / span 3", "4 / span 3", "4 / span 3"], // the small map is left of the last one
+            6 => ["1 / span 3", "4 / span 3", "1 / span 2", "5 / span 2", "3 / span 2"],
+            _ => ["1 / span 3", "4 / span 3", "1 / span 3", "4 / span 3"]
+        };
+
+        return tiles.Zip(columns.Prepend("1 / span 6")).OrderBy(t => t is (Tile.RightRepeater, "5 / span 2") ? 1 : 0).ToArray();
+    }
+
+    /// <summary>The height of all rows together, in heights of the first camera.</summary>
+    private string ViewerStyle()
+        => $"--portrait-rows: {VisibleTileCount() switch { <= 1 => "1", 3 => "1.5", 6 => "1.8334", _ => "2" }};";
 
     private async Task ToggleGridMode()
     {

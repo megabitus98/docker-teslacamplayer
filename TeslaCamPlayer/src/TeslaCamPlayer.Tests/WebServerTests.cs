@@ -125,6 +125,13 @@ public sealed class WebServerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ThePage_SaysThatItIsLoadingBeforeTheClientRuns()
+    {
+        // An iPhone with iOS 27 needs many seconds to start the client over http://, and the page was white until then.
+        Assert.Matches("(?s)<div id=\"app\">\\s*<div class=\"loading-screen\" role=\"status\">.*Loading", await _client.GetStringAsync("/"));
+    }
+
+    [Fact]
     public void ThePageAndTheSettings_AreFoundNextToTheProgram()
     {
         Assert.Equal(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), Path.TrimEndingDirectorySeparator(LogValue("Content root path: ")));

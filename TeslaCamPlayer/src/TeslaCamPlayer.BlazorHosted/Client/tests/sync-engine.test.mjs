@@ -8,7 +8,7 @@ class FakeVideo {
         Object.assign(this, {
             world, bufferedTo, seekMs, speed, duration: 100, playbackRate: 1, paused: true, seeking: false,
             error: null, listeners: {}, time: 0, seeks: [], plays: 0, source: "", networkState: 2, lazy: false, shy: false, startMs: 0,
-            footageUntil: Infinity
+            dataAt: 0, footageUntil: Infinity
         });
         world.videos.push(this);
     }
@@ -18,7 +18,7 @@ class FakeVideo {
     get ended() { return this.time >= Math.min(this.duration, this.soughtTo > this.footageUntil ? this.footageUntil : Infinity); }
     get readyState() {
         if (!this.source || this.error) return 0;
-        if (this.lazy) return 1;
+        if (this.lazy || this.world.now < this.dataAt) return 1;
         if (this.seeking) return 1;
         if (this.shy) return 2;
         return this.time < Math.min(this.bufferedTo, this.duration) - 0.05 ? 4 : 2;
@@ -50,7 +50,7 @@ class FakeVideo {
     fail() { this.error = { code: 2 }; for (const fn of this.listeners.error ?? []) fn({ target: this }); }
     advance(ms) {
         if (this.seeking && this.world.now >= this.seekDone) this.seeking = false;
-        if (!this.paused && !this.seeking && this.source && !this.error && this.world.now >= this.movesAt) {
+        if (!this.paused && !this.seeking && this.source && !this.error && this.world.now >= Math.max(this.movesAt, this.dataAt)) {
             this.time = Math.min(this.time + ms / 1000 * this.playbackRate * this.speed, this.bufferedTo, this.duration);
         }
     }
@@ -537,6 +537,24 @@ test("a paused page comes to rest even when the browser loads nothing before pla
     engine.play();
     world.run(3000);
     assert.ok(Object.values(videos).every(v => !v.paused && v.time > 1));
+});
+
+test("a paused page shows the pictures of a browser that loads nothing before play()", () => {
+    const { world, videos, engine } = setup();
+    engine.load({ front: "/b.mp4", back: "/c.mp4", left: "/d.mp4" }, 100, 20);
+    for (const video of Object.values(videos)) Object.assign(video, { lazy: true, networkState: 1 });
+    world.run(1000);
+    assert.ok(Object.values(videos).every(v => v.paused && v.readyState >= 2 && Math.abs(v.time - 20) < 0.005));
+    assert.equal(engine.idle, true);
+});
+
+test("a camera that gets its first data late does not play on its own while the page is paused", () => {
+    const { world, videos, engine } = setup();
+    engine.load({ front: "/b.mp4", back: "/c.mp4", left: "/d.mp4" }, 100, 20);
+    videos.back.dataAt = world.now + 15_000;
+    world.run(20_000);
+    assert.ok(videos.back.plays > 0, "it was asked to load");
+    assert.ok(Object.values(videos).every(v => v.paused && Math.abs(v.time - 20) < 0.005), `${Object.values(videos).map(v => v.time)}`);
 });
 
 test("a new speed while playing reaches every camera, also one that is being corrected", () => {

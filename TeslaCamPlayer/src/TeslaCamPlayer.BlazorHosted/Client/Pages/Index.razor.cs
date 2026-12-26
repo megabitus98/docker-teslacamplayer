@@ -34,7 +34,11 @@ public partial class Index : ComponentBase, IAsyncDisposable
     // Cache of loaded clips for scroll position calculation and navigation
     private Dictionary<int, Clip> _loadedClips = new();
 
-    private MudDatePicker _datePicker;
+    private const string PhoneQuery = "(max-width: 599px), (min-width: 600px) and (max-width: 959px) and (max-height: 499px) and (pointer: coarse)"; // $phone in _phone.scss
+
+    private MudDatePicker _datePicker; // null while the calendar is folded away
+    private bool _isPhone;
+    private bool _showCalendar = true;
     private bool _setDatePickerInitialDate;
 
     private System.Timers.Timer _scrollDebounceTimer;
@@ -64,6 +68,11 @@ public partial class Index : ComponentBase, IAsyncDisposable
 
     protected override async Task OnInitializedAsync()
     {
+        // MudDrawer closes itself below its breakpoint, but only when the whole page is drawn, and then draws all of it again
+        _isBrowserCollapsed = !JsRuntime.MatchesMedia("(max-width: 959.98px)");
+        _isPhone = JsRuntime.MatchesMedia(PhoneQuery);
+        _showCalendar = !_isPhone; // there it takes the room of the list, and half of the time that opening the drawer needs
+
         _scrollDebounceTimer = new(100);
         _scrollDebounceTimer.Elapsed += ScrollDebounceTimerTick;
 
@@ -76,15 +85,13 @@ public partial class Index : ComponentBase, IAsyncDisposable
         _refreshStatusSubscription ??= StatusHubClient.RegisterRefreshHandler(HandleRefreshStatusAsync);
         _exportStatusSubscription ??= StatusHubClient.RegisterExportHandler(HandleExportStatusAsync);
 
-        // The hub only reports progress: the page works without it, and does not wait for it.
-        _ = StatusHubClient.EnsureConnectedAsync();
-        _ = CheckForUpdateAsync();
-        var appSettings = LoadAppSettingsAsync();
         await LoadConfigAsync();
-
         await InitializeClipsAsync();
 
-        await appSettings;
+        // Last, because each of them costs a slow phone a part of a second, and an event can be watched without them
+        _ = StatusHubClient.EnsureConnectedAsync();
+        _ = CheckForUpdateAsync();
+        await LoadAppSettingsAsync();
         // NeedsSetup alone also means "never saved here", which is how a working container with
         // environment variables looks. Only an unusable folder is worth a dialog that cannot be closed.
         if (_appSettings?.Settings.Any(item => item is { Key: "ClipsRootPath", IsValid: false }) == true)
@@ -97,7 +104,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
     {
         try
         {
-            var config = await HttpClient.GetFromNewtonsoftJsonAsync<AppConfig>("Api/GetConfig");
+            var config = await HttpClient.GetJsonAsync<AppConfig>("Api/GetConfig");
             _enableDelete = config?.EnableDelete ?? false;
             _speedUnit = config?.SpeedUnit ?? "kmh";
             _timeFormat = config?.TimeFormat ?? TimeFormats.DefaultTimeFormat;
@@ -118,7 +125,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
     {
         try
         {
-            _updateCheck = await HttpClient.GetFromNewtonsoftJsonAsync<UpdateCheckResult>("Api/UpdateCheck");
+            _updateCheck = await HttpClient.GetJsonAsync<UpdateCheckResult>("Api/UpdateCheck");
             StateHasChanged();
         }
         catch
@@ -131,7 +138,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
     {
         try
         {
-            _appSettings = await HttpClient.GetFromNewtonsoftJsonAsync<AppSettingsResponse>("Api/GetAppSettings");
+            _appSettings = await HttpClient.GetJsonAsync<AppSettingsResponse>("Api/GetAppSettings");
         }
         catch
         {
@@ -144,6 +151,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
         if (!_setDatePickerInitialDate && _activeClip != null && _datePicker != null)
         {
             _setDatePickerInitialDate = true;
+            _ignoreDatePicked = CalendarDay(_activeClip);
             await _datePicker.GoToDate(CalendarDay(_activeClip));
         }
     }
@@ -213,7 +221,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
     private async Task OpenMapDialogAsync()
     {
         var wasPlaying = _clipViewer.IsPlaying;
-        var filter = _eventFilter.ToQuery();
+        var kinds = _eventFilter.SelectedKinds().ToArray(); // the query is empty for all of them, and for none
         await _clipViewer.SetPlayingAsync(false);
 
         var parameters = new DialogParameters
@@ -221,12 +229,12 @@ public partial class Index : ComponentBase, IAsyncDisposable
             [nameof(EventMapDialog.Filter)] = _eventFilter,
             [nameof(EventMapDialog.DateTimePattern)] = EventDatePattern
         };
-        var options = new DialogOptions { FullScreen = true, NoHeader = true, CloseOnEscapeKey = true };
+        var options = new DialogOptions { FullScreen = true, NoHeader = true, CloseOnEscapeKey = true, DisableBackdropClick = true };
         var result = await DialogService.Show<EventMapDialog>("Map", parameters, options).Result;
 
         await _clipViewer.SetPlayingAsync(wasPlaying);
         await OpenPickedEventAsync(result);
-        if (_eventFilter.ToQuery() != filter)
+        if (!_eventFilter.SelectedKinds().SequenceEqual(kinds))
             await ApplyFilterAsync();
     }
 
@@ -307,7 +315,8 @@ public partial class Index : ComponentBase, IAsyncDisposable
         _isChoosingEvent = false; // it is chosen; loading it takes long on a slow disk
         _activeClip = clip;
         _ignoreDatePicked = CalendarDay(clip);
-        _datePicker.Date = CalendarDay(clip); // renders the page before it returns, but only when the day changes
+        if (_datePicker != null)
+            _datePicker.Date = CalendarDay(clip); // renders the page before it returns, but only when the day changes
         StateHasChanged();
         if (activation == _activation)
         {
@@ -411,7 +420,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
         }
 
         response.EnsureSuccessStatusCode();
-        var clip = await response.ReadFromNewtonsoftJsonAsync<Clip>();
+        var clip = await response.ReadJsonAsync<Clip>();
         await SetActiveClip(clip);
         if (_activeClip?.DirectoryPath != clip.DirectoryPath)
             return true; // not unlocked

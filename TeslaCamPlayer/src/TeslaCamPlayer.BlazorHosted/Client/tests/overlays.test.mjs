@@ -195,6 +195,20 @@ test("minimap_withoutGps_keepsSayingSo_whenItIsHiddenAndShownAgain", () => {
     assert.equal(reason(), "GPS unavailable");
 });
 
+test("minimap_withoutAnyPlace_isMarked_soThatAPhoneLeavesItOut", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const isUnknown = route => {
+        const { minimap, container } = newMinimap();
+        minimap.setRoute(route);
+        t.mock.timers.tick(3_000);
+        assert.equal(isFallback(container), true);
+        return find(container, "sei-minimap").classList.contains("is-unknown");
+    };
+
+    assert.equal(isUnknown({ points: [] }), true);
+    assert.equal(isUnknown({ points: [], fallbackLocation: "Main Street" }), false);
+});
+
 const at50 = { latitudeDeg: 50.001, longitudeDeg: 26, headingDeg: 90, vehicleSpeedMps: 11 };
 
 test("minimap_anotherEvent_isNeverShownOnTheRouteOfTheLastOne", t => {
@@ -254,6 +268,36 @@ test("minimap_routeThatComesLate_doesNotReplaceTheStreetThatTheMapKnows", () => 
 
     minimap.openEvent("b");
     assert.equal(street(), "");
+});
+
+test("minimap_loadsTheRouteOfTheEventThatIsShown_andSaysWhereItIsWithoutOne", async t => {
+    const requests = [];
+    t.mock.method(globalThis, "fetch", (url, { signal }) => new Promise((resolve, reject) => {
+        requests.push({ url, signal, answer: body => resolve({ ok: true, json: async () => body }), fail: () => resolve({ ok: false, status: 500 }) });
+        signal.addEventListener("abort", () => reject(signal.reason));
+    }));
+    const { minimap, container } = newMinimap();
+    const first = minimap.loadRoute("/clips/a b", "Main Street");
+    assert.equal(requests[0].url, "Api/MinimapRoute?clipDirectoryPath=%2Fclips%2Fa%20b");
+
+    const second = minimap.loadRoute("/clips/c", "Side Street");
+    assert.equal(requests[0].signal.aborted, true, "it must not hold a connection for an event that is gone");
+    await first;
+    assert.equal(map, null);
+    requests[1].answer(route(50));
+    await second;
+    map.handlers.load();
+    assert.match(routeLine(), /50\.0/);
+
+    const third = minimap.loadRoute("/clips/d", "Side Street");
+    requests[2].fail();
+    await third;
+    assert.equal(find(container, "sei-minimap__street").textContent, "Side Street");
+    assert.doesNotMatch(routeLine(), /50\.0/);
+
+    minimap.loadRoute("/clips/e");
+    minimap.dispose();
+    assert.equal(requests[3].signal.aborted, true);
 });
 
 test("minimap_routeThatCannotBeLoaded_stillGivesAMapFromTheTelemetry", t => {

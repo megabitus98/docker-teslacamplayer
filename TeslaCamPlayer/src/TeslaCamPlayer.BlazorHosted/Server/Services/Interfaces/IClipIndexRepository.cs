@@ -37,11 +37,11 @@ public interface IClipIndexRepository
 
     Task<EventLocationsResponse> GetEventLocationsAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null);
 
-    /// <summary>Folders of the events whose reason and place (see event.json) are not stored yet.</summary>
+    /// <summary>Folders of the events whose event.json is not stored yet.</summary>
     Task<IReadOnlyList<string>> GetDirectoriesWithoutReasonAsync();
 
-    /// <summary>Stores the reasons with the places, 0/0 for an event without one.</summary>
-    Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason, (double Latitude, double Longitude) Location)> reasons);
+    /// <summary>Stores what the filter and the map need of each event.json: reason, place and time.</summary>
+    Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, Event Event)> events);
 
     /// <summary>False until a full pass has finished, and during a refresh: after a restart its rest is missing.</summary>
     Task<bool> IsCompleteAsync();

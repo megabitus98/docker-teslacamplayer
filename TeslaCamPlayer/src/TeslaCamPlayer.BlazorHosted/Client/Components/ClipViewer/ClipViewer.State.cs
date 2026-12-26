@@ -22,6 +22,7 @@ public partial class ClipViewer
     private bool _isFullscreenPending;
     private double[] _pendingFullscreenStartRect;
     private ElementReference _gridElement;
+    private RenderPart _timelinePart;
     private DotNetObjectReference<ClipViewer> _objRef;
     private (double Start, double End) _exportRange;
     // Committed export intervals, seconds from _clip.StartDate — same basis as _exportRange.

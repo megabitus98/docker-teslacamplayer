@@ -35,6 +35,7 @@
     <DialogActions>
         @if (_status?.State == ExportState.Completed && !string.IsNullOrWhiteSpace(_status?.OutputUrl))
         {
+            <MudButton Color="Color.Success" Class="watch-export" Href="@ExportLinks.Watch(_status.OutputUrl)" Target="_blank">Watch</MudButton>
             <MudButton Color="Color.Success" Href="@_status.OutputUrl" Target="_blank">Download</MudButton>
         }
         @if ((_status == null || _status.State == ExportState.Pending || _status.State == ExportState.Running) && !_isCancelling)

@@ -295,7 +295,7 @@ export class SyncEngine {
             return false;
         }
         if (!this.#wantPlaying || this.#atEnd(video)) {
-            return video.readyState >= HAVE_CURRENT_DATA;
+            return video.readyState >= HAVE_CURRENT_DATA && (this.#wantPlaying || video.paused);
         }
         if (video.readyState < HAVE_FUTURE_DATA) {
             // WebKit can stay at "current data" for good after a seek, even while it plays. After running dry
@@ -318,7 +318,7 @@ export class SyncEngine {
                 camera.canPlay = video.readyState < HAVE_FUTURE_DATA;
                 video.pause();
             }
-        } else if (this.#wantPlaying && !video.seeking && !video.ended && video.readyState < HAVE_FUTURE_DATA &&
+        } else if (!video.seeking && !video.ended && video.readyState < (this.#wantPlaying ? HAVE_FUTURE_DATA : HAVE_CURRENT_DATA) &&
             (video.networkState === NETWORK_IDLE || this.#now() - this.#waitingSince >= WAKE_UP_MS)) {
             camera.triedAt = video.currentTime;
             video.play()?.catch(() => {});
@@ -339,6 +339,9 @@ export class SyncEngine {
             for (const camera of waitedFor) {
                 camera.late = camera.unreliable = true;
                 camera.lead = FIRST_LEAD;
+                if (!this.#wantPlaying) {
+                    camera.video.pause(); // #wakeUp has asked it to play, and nobody watches it from here on
+                }
             }
         }
         if (this.#seekQueued) {

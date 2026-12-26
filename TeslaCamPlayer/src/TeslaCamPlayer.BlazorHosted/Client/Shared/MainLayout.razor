@@ -1,4 +1,5 @@
 ﻿@inherits LayoutComponentBase
+@inject IJSRuntime JsRuntime
 
 <MudThemeProvider @ref="@provider" @bind-IsDarkMode="@useDarkMode" />
 <MudDialogProvider />
@@ -10,14 +11,14 @@
     private bool useDarkMode;
     private MudThemeProvider provider;
 
+    // provider.GetSystemPreference() answers only after the first render, which a phone would show in the wrong colours for seconds
+    protected override void OnInitialized()
+        => useDarkMode = JsRuntime.MatchesMedia("(prefers-color-scheme: dark)");
+
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender)
-        {
-            useDarkMode = await provider.GetSystemPreference();
             await provider.WatchSystemPreference(OnSystemPreferenceChanged);
-            StateHasChanged();
-        }
     }
 
     private async Task OnSystemPreferenceChanged(bool newValue)

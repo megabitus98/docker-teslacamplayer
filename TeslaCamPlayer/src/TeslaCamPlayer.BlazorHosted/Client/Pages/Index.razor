@@ -9,37 +9,38 @@
 }
 <MudLayout Class="@(_uiBlurPx > 0 ? "tcp-glass" : null)">
     <MudAppBar Elevation="1">
-        <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" OnClick="@ToggleDrawer" />
+        <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" aria-label="Events" OnClick="@ToggleDrawer" />
         <MudSpacer />
         @if (!_isExportMode)
         {
-            <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="@ToggleExportMode">
-                <MudIcon Icon="@Icons.Material.Filled.FileUpload" Class="mr-2" /> Export Video
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" aria-label="Export Video" OnClick="@ToggleExportMode">
+                <MudIcon Icon="@Icons.Material.Filled.FileUpload" Class="mr-2 d-none d-sm-inline-flex" /> Export<span class="appbar-long">&nbsp;Video</span>
             </MudButton>
         }
         else
         {
-            <MudButton Variant="Variant.Outlined" Color="Color.Primary" OnClick="@OpenExportDialog">
-                <MudIcon Icon="@Icons.Material.Filled.FileUpload" Class="mr-2" /> Export Video
+            <MudButton Variant="Variant.Outlined" Color="Color.Primary" aria-label="Export Video" OnClick="@OpenExportDialog">
+                <MudIcon Icon="@Icons.Material.Filled.FileUpload" Class="mr-2 d-none d-sm-inline-flex" /> Export<span class="appbar-long">&nbsp;Video</span>
             </MudButton>
-            <MudButton Variant="Variant.Filled" Color="Color.Primary" Class="ml-2" OnClick="@ToggleExportMode">
-                <MudIcon Icon="@Icons.Material.Filled.Close" Class="mr-2" /> Exit Export Mode
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" Class="ml-2" aria-label="Exit Export Mode" OnClick="@ToggleExportMode">
+                <MudIcon Icon="@Icons.Material.Filled.Close" Class="mr-2 d-none d-sm-inline-flex" /> Exit<span class="appbar-long">&nbsp;Export Mode</span>
             </MudButton>
         }
-        <MudButton Variant="Variant.Text" Color="Color.Inherit" Class="ml-2" OnClick="@OpenExportHistoryDialog">History</MudButton>
+        <MudButton Variant="Variant.Text" Color="Color.Inherit" Class="ml-2 d-none d-sm-inline-flex" OnClick="@OpenExportHistoryDialog">History</MudButton>
+        <MudIconButton Icon="@Icons.Material.Filled.History" Color="Color.Inherit" Class="d-sm-none" aria-label="Export history" OnClick="@OpenExportHistoryDialog" />
         <MudTooltip Text="Map" ShowOnFocus="false">
             <MudIconButton Icon="@Icons.Material.Filled.Map" Color="Color.Inherit" aria-label="Map of all events" OnClick="@OpenMapDialogAsync" />
         </MudTooltip>
         <MudTooltip Text="Settings">
-            <MudIconButton Icon="@Icons.Material.Filled.Settings" Color="Color.Inherit" OnClick="@OpenSettingsDialog" />
+            <MudIconButton Icon="@Icons.Material.Filled.Settings" Color="Color.Inherit" aria-label="Settings" OnClick="@OpenSettingsDialog" />
         </MudTooltip>
-        <MudIconButton Icon="@Icons.Custom.Brands.GitHub" Color="Color.Inherit" Class="d-none d-sm-inline-flex" Href="https://github.com/megabitus98/docker-teslacamplayer" Target="_blank" />
-        <MudBadge Dot="true" Color="Color.Warning" Overlap="false" Visible="@(_updateCheck?.UpdateAvailable == true)">
+        <MudIconButton Icon="@Icons.Custom.Brands.GitHub" Color="Color.Inherit" Class="d-none d-sm-inline-flex" aria-label="GitHub" Href="https://github.com/megabitus98/docker-teslacamplayer" Target="_blank" />
+        <MudBadge Dot="true" Color="Color.Warning" Overlap="false" Class="@("appbar-version" + (_isExportMode ? " d-none d-sm-inline-block" : null))" Visible="@(_updateCheck?.UpdateAvailable == true)">
             @if (_updateCheck?.UpdateAvailable == true)
             {
                 <MudTooltip Text="@($"New version {_updateCheck.Latest} available — release notes")">
                     @* Plain anchor: MudLink's color class is !important and overrides the appbar text color *@
-                    <a href="@_updateCheck.Url" target="_blank" style="text-decoration: none; color: inherit;">
+                    <a href="@_updateCheck.Url" target="_blank" aria-label="@($"{_updateCheck.Current}, new version {_updateCheck.Latest} available")" style="text-decoration: none; color: inherit;">
                         <MudText Typo="Typo.h6" Class="ml-2">@_updateCheck?.Current</MudText>
                     </a>
                 </MudTooltip>
@@ -50,11 +51,11 @@
             }
         </MudBadge>
     </MudAppBar>
-    <MudDrawer @bind-Open="@_isBrowserCollapsed" Elevation="1">
+    <MudDrawer @ref="_drawer" @bind-Open="@_isBrowserCollapsed" Elevation="1">
         <MudDrawerHeader>
             <MudText Typo="Typo.h6">TeslaCamPlayer</MudText>
         </MudDrawerHeader>
-        @if (_isInitialLoading)
+        @if (!_showsBrowser)
         {
             <div class="loading-screen">
                 <MudProgressLinear Color="Color.Default" Indeterminate="true" />
@@ -62,25 +63,30 @@
         }
         else
         {
-            <MudDatePicker @ref="_datePicker" PickerVariant="PickerVariant.Static" IsDateDisabledFunc="IsDateDisabledFunc"
-                           FirstDayOfWeek="DayOfWeek.Monday" Class="browser-date-picker" DateChanged="DatePicked"
-                           @onmousewheel="@(WithoutRender.Handle<WheelEventArgs>(DatePickerOnMouseWheel))" />
+            @if (_showCalendar)
+            {
+                <EventCalendar @ref="_datePicker" PickerVariant="PickerVariant.Static" IsDateDisabledFunc="IsDateDisabledFunc"
+                               FirstDayOfWeek="DayOfWeek.Monday" Class="browser-date-picker" DateChanged="DatePicked" DayClicked="DayClicked"
+                               @onmousewheel="@(WithoutRender.Handle<WheelEventArgs>(DatePickerOnMouseWheel))" />
+            }
 
             <MudToolBar Class="py-2">
                 <MudTooltip Text="Refresh Events">
-                    <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small"
+                    <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small" aria-label="Refresh events"
                                    OnClick="@(() => RefreshEventsAsync(true))" />
                 </MudTooltip>
                 @if (_enableDelete)
                 {
                     <MudTooltip Text="@(_activeClip?.Type == ClipType.Recent ? "RecentClips cannot be deleted" : "Delete Selected Event")">
-                        <MudIconButton Icon="@Icons.Material.Filled.Delete" Size="Size.Small" Color="Color.Error"
+                        <MudIconButton Icon="@Icons.Material.Filled.Delete" Size="Size.Small" Color="Color.Error" aria-label="Delete selected event"
                                        Disabled="@(_activeClip?.Type == ClipType.Recent)"
                                        OnClick="@OpenDeleteConfirmationDialog" />
                     </MudTooltip>
                 }
                 <MudSpacer />
-                <MudIconButton Icon="@Icons.Material.Filled.FilterAlt" Size="Size.Small" OnClick="@ToggleFilter" />
+                <MudIconButton Icon="@Icons.Material.Filled.CalendarMonth" Size="Size.Small" Color="@(_showCalendar ? Color.Primary : Color.Default)"
+                               Class="calendar-toggle" aria-label="Calendar" aria-expanded="@(_showCalendar ? "true" : "false")" OnClick="@ToggleCalendar" />
+                <MudIconButton Icon="@Icons.Material.Filled.FilterAlt" Size="Size.Small" aria-label="Filter" OnClick="@ToggleFilter" />
 
                 <MudPopover @bind-Open="_showFilter" AnchorOrigin="Origin.CenterLeft"
                             TransformOrigin="Origin.CenterRight" Class="pa-4 event-filter">
@@ -115,7 +121,7 @@
                         {
                             <div class="event @(_activeClip?.DirectoryPath == context.DirectoryPath ? "event--active" : null)" @key="@context.DirectoryPath"
                                  style="height: 88px; box-sizing: border-box; overflow: hidden; margin: 0; padding: 5px;"
-                                 @onclick="@(() => SetActiveClip(context))">
+                                 @onclick="@(() => PickEventAsync(context))">
                                 <div style="position: relative; width: 128px; height: 72px; flex: 0 0 auto;">
                                     <img class="thumbnail"
                                          src="@(!string.IsNullOrWhiteSpace(context.ThumbnailUrl) ? context.ThumbnailUrl : "/img/no-thumbnail.png")"
@@ -188,10 +194,18 @@
 </MudOverlay>
 
 @code {
+    private MudDrawer _drawer;
     private bool _isBrowserCollapsed = true;
 
     private void ToggleDrawer()
     {
         _isBrowserCollapsed = !_isBrowserCollapsed;
+        _showsBrowser |= _isBrowserCollapsed && !_isInitialLoading;
+    }
+
+    private async Task PickEventAsync(Clip clip)
+    {
+        await _drawer.OnNavigation(); // closes it where it covers the player
+        await SetActiveClip(clip);
     }
 }

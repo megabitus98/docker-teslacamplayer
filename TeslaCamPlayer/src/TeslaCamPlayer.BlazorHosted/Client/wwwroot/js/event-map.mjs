@@ -76,11 +76,17 @@ export function createEventMap(container, page, query) {
         map.on("movestart", event => {
             isMoved ||= Boolean(event.originalEvent);
         });
+        map.on("wheel", () => {
+            isMoved = true; // the first turn of a mouse wheel starts a move without its event
+        });
+        map.on("resize", followEvents);
         map.on("mousemove", event => {
             map.getCanvas().style.cursor = nearest(event.point) ? "pointer" : "";
         });
         map.on("click", event => {
-            void select(nearest(event.point));
+            if (event.originalEvent.detail < 2) { // the second click of a double click hits what has moved there meanwhile
+                void select(nearest(event.point));
+            }
         });
         const canvas = map.getCanvas();
         canvas.setAttribute("aria-label", "Map of the events. Arrow keys move it, plus and minus zoom, Enter lists the events nearest to the middle.");
@@ -143,8 +149,8 @@ export function createEventMap(container, page, query) {
     }
 
     function followEvents() {
-        if (!isMoved && events.length) {
-            map.fitBounds(boundsOf(events.map(coordinatesOf)), { padding: EDGE, maxZoom: 14, animate: false });
+        if (map && !isMoved && events.length) {
+            map.fitBounds(boundsOf(events.map(coordinatesOf)), { padding: roomBesidePanel(), maxZoom: 14, animate: false });
         }
     }
 
@@ -191,7 +197,7 @@ export function createEventMap(container, page, query) {
     }
 
     function mark(feature) {
-        map?.getSource("marked").setData(collectionOf(feature ? [{ type: "Feature", properties: feature.properties, geometry: feature.geometry }] : []));
+        map?.getSource("marked")?.setData(collectionOf(feature ? [{ type: "Feature", properties: feature.properties, geometry: feature.geometry }] : []));
     }
 
     function panel() {
@@ -200,8 +206,8 @@ export function createEventMap(container, page, query) {
 
     /** The panel is at the left, or on a phone at the bottom. */
     function roomBesidePanel() {
-        const { offsetLeft, offsetTop, offsetWidth } = panel();
-        const isSheet = offsetWidth > container.clientWidth / 2;
+        const { offsetLeft, offsetTop, offsetWidth } = panel() ?? { offsetLeft: 0, offsetTop: 0, offsetWidth: 0 };
+        const isSheet = offsetTop > 0;
         return {
             top: EDGE,
             right: EDGE,
@@ -301,7 +307,7 @@ function withEvents(baseMap, events, color) {
         sources: {
             ...baseMap.sources,
             // In much smaller groups, so that it keeps the shape of the places
-            heat: { type: "geojson", data, cluster: true, clusterRadius: 12, maxzoom: MAX_ZOOM },
+            heat: { type: "geojson", data, cluster: true, clusterRadius: 12, clusterMaxZoom: MAX_ZOOM, maxzoom: MAX_ZOOM + 1 },
             events: { type: "geojson", data, cluster: true, clusterRadius: 56, clusterMaxZoom: MAX_ZOOM, maxzoom: MAX_ZOOM + 1 },
             marked: { type: "geojson", data: collectionOf([]) }
         },

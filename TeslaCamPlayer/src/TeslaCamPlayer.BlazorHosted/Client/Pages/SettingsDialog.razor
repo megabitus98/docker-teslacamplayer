@@ -1,10 +1,8 @@
-@using System.Text
 @using MudBlazor
-@using Newtonsoft.Json
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
 @inject HttpClient HttpClient
 
-<MudDialog DefaultFocus="DefaultFocus.Element" Class="pa-2">
+<MudDialog DefaultFocus="DefaultFocus.Element" Class="pa-2 dialog-full">
     <DialogContent>
         @if (IsRequiredSetup)
         {
@@ -51,7 +49,7 @@
                     <div class="d-flex flex-column mt-1" style="gap: 12px;">
                         @foreach (var item in items)
                         {
-                            <div class="d-flex align-start" style="gap: 4px;">
+                            <div class="setting d-flex align-start" style="gap: 4px;">
                                 <div class="flex-grow-1" style="min-width: 0;">
                                     @if (item.InputType == "boolean")
                                     {
@@ -91,11 +89,13 @@
                                                       Error="@HasError(item)"
                                                       ErrorText="@GetValidationMessage(item)"
                                                       InputType="@GetMudInputType(item)"
+                                                      InputMode="@GetInputMode(item)"
+                                                      autocapitalize="off" autocorrect="off"
                                                       Immediate="true" />
                                     }
                                 </div>
 
-                                <MudTooltip Arrow="true" Placement="Placement.Left" Class="mt-3">
+                                <MudTooltip Arrow="true" Placement="Placement.Left" Class="mt-3 setting__values" RootClass="setting__source">
                                     <ChildContent>
                                         <MudIcon Icon="@Icons.Material.Outlined.Info" Size="Size.Small" Class="mud-text-secondary" />
                                     </ChildContent>
@@ -107,7 +107,7 @@
                                         </div>
                                     </TooltipContent>
                                 </MudTooltip>
-                                <MudTooltip Text="Reset to default" Class="mt-1">
+                                <MudTooltip Text="Reset to default" Class="mt-1" RootClass="setting__reset">
                                     <MudIconButton Icon="@Icons.Material.Filled.SettingsBackupRestore"
                                                    Size="Size.Small"
                                                    Disabled="@(!_resetKeys.Contains(item.Key) && string.IsNullOrWhiteSpace(item.SavedValue))"
@@ -165,8 +165,7 @@
     {
         try
         {
-            var body = await HttpClient.GetStringAsync("Api/TeslaStatus");
-            _teslaStatus = JsonConvert.DeserializeObject<TeslaConnectionStatus>(body);
+            _teslaStatus = await HttpClient.GetJsonAsync<TeslaConnectionStatus>("Api/TeslaStatus");
         }
         catch
         {
@@ -181,6 +180,13 @@
 
         return IsNumeric(item) ? MudBlazor.InputType.Number : MudBlazor.InputType.Text;
     }
+
+    private static InputMode GetInputMode(AppSettingItem item) => item.InputType switch
+    {
+        "integer" => InputMode.numeric,
+        "decimal" => InputMode.@decimal,
+        _ => InputMode.text
+    };
 
     private IEnumerable<(string Title, AppSettingItem[] Items)> GroupedSettings()
     {
@@ -257,11 +263,8 @@
 
         try
         {
-            var json = JsonConvert.SerializeObject(request);
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var response = await HttpClient.PostAsync("Api/SaveAppSettings", content);
-            var body = await response.Content.ReadAsStringAsync();
-            var result = JsonConvert.DeserializeObject<SaveAppSettingsResponse>(body);
+            using var response = await HttpClient.PostJsonAsync("Api/SaveAppSettings", request);
+            var result = await response.ReadJsonAsync<SaveAppSettingsResponse>();
 
             if (response.IsSuccessStatusCode && result?.Success == true)
             {
@@ -277,6 +280,10 @@
                     _fieldErrors[key] = value;
                 }
             }
+        }
+        catch (System.Text.Json.JsonException) // the error page of a reverse proxy, for example
+        {
+            _errorMessage = "The server gave no valid answer. Please try again.";
         }
         catch (Exception ex)
         {

@@ -353,9 +353,9 @@ public class ApiController : ControllerBase
         if (video.Parts.FirstOrDefault(part => part.FilePath != null) is { FilePath: { } firstFile } && !System.IO.File.Exists(firstFile))
             return NotFound();
 
-        LimitOpenEndedRange();
+        LimitLongRange();
         // With a cacheable video Chrome asks its cache first, and that turns the open-ended ranges into ones
-        // with an end: too long, but no longer recognisable for LimitOpenEndedRange.
+        // with an end: which LimitLongRange answers in parts as well.
         Response.Headers.CacheControl = "no-store";
         return File(
             new SegmentedFileStream(video.Parts),
@@ -373,20 +373,18 @@ public class ApiController : ControllerBase
     // Chrome and Firefox ask for "everything from here on" and stop reading once they have buffered enough,
     // which keeps the connection busy. They open at most six per HTTP/1.1 host, so six cameras would block
     // every other request (seeks, telemetry, map). Answering with a bounded part is valid HTTP: they ask for
-    // the next part when they need it, and the connection is free in between. WebKit is left alone, because
-    // it can take the end of such a part for the end of the video.
-    private void LimitOpenEndedRange()
+    // the next part when they need it, and the connection is free in between. Safari does the same, but names
+    // the last byte. An open end from WebKit is left alone, because it can take the end of such a part for the end of the video.
+    private void LimitLongRange()
     {
-        var userAgent = Request.Headers.UserAgent.ToString();
-        if (!userAgent.Contains("Chrome/") && !userAgent.Contains("Firefox/"))
+        var range = Request.GetTypedHeaders().Range;
+        if (range?.Unit != "bytes" || range.Ranges.Count != 1 || range.Ranges.First() is not { From: { } from, To: var to } ||
+            from > long.MaxValue - MaxVideoResponseBytes)
             return;
 
-        var range = Request.GetTypedHeaders().Range;
-        if (range?.Unit == "bytes" && range.Ranges.Count == 1 && range.Ranges.First() is { From: { } from, To: null } &&
-            from <= long.MaxValue - MaxVideoResponseBytes)
-        {
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (to == null ? userAgent.Contains("Chrome/") || userAgent.Contains("Firefox/") : to - from >= MaxVideoResponseBytes)
             Request.Headers.Range = new RangeHeaderValue(from, from + MaxVideoResponseBytes - 1).ToString();
-        }
     }
 
     private static string EventClipKey(string path) => $"event-clip:{path}";
@@ -492,13 +490,14 @@ public class ApiController : ControllerBase
     }
 
     [HttpGet]
-    public IActionResult ExportFile(string path)
+    public IActionResult ExportFile(string path, bool watch = false)
     {
         if (string.IsNullOrWhiteSpace(path)) return BadRequest();
         path = Path.GetFullPath(path);
         var exportsRoot = Path.GetFullPath(_settingsProvider.Settings.ExportRootPath);
         if (!PathSafety.IsUnder(exportsRoot, path)) return BadRequest("Invalid path");
         if (!System.IO.File.Exists(path)) return NotFound();
+        if (watch) return PhysicalFile(path, Path.GetExtension(path).ToLowerInvariant() == ".mov" ? "video/quicktime" : "video/mp4", enableRangeProcessing: true);
         // Same serving mechanism as ServeFile: PhysicalFile helper with range processing.
         return PhysicalFile(path, "application/octet-stream", Path.GetFileName(path), enableRangeProcessing: true);
     }

@@ -1,8 +1,5 @@
 @namespace TeslaCamPlayer.BlazorHosted.Client.Components
-@using System.Net.Http.Json
-@using System.Text.Json
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
-@inject HttpClient HttpClient
 @inject IJSRuntime JsRuntime
 @implements IAsyncDisposable
 
@@ -31,7 +28,6 @@
     private IJSObjectReference _module;
     private IJSObjectReference _instance;
     private string _loadedClipPath = "";
-    private CancellationTokenSource _routeLoad;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -44,22 +40,8 @@
         {
             _module = await JsRuntime.InvokeAsync<IJSObjectReference>(
                 "import",
-                "./js/dashcam/minimap-interop.js?v=0.7.2");
-
-            JsonElement? theme = null;
-            try
-            {
-                theme = await HttpClient.GetFromJsonAsync<JsonElement>("Api/MinimapTheme");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Minimap theme load failed; using renderer defaults: {ex.Message}");
-            }
-
-            _instance = await _module.InvokeAsync<IJSObjectReference>(
-                "initializeMinimap",
-                _container,
-                theme);
+                "./js/dashcam/minimap-interop.js?v=1.0.0");
+            _instance = await _module.InvokeAsync<IJSObjectReference>("createMinimap", _container);
             await _instance.InvokeVoidAsync("setVisible", IsVisible);
             await InstanceChanged.InvokeAsync();
             await LoadRouteAsync(Clip);
@@ -89,53 +71,12 @@
 
     private async Task LoadRouteAsync(Clip clip)
     {
-        // Reading a route can take seconds. Do not let it hold a connection, or the server's disk, for an
-        // event that is not shown any more.
-        _routeLoad?.Cancel();
-        var load = _routeLoad = new CancellationTokenSource();
         _loadedClipPath = clip?.DirectoryPath ?? "";
-        if (_instance == null)
-        {
-            return;
-        }
-
-        MinimapRouteResponse route;
-        if (string.IsNullOrWhiteSpace(clip?.DirectoryPath))
-        {
-            route = new MinimapRouteResponse();
-        }
-        else
-        {
-            try
-            {
-                route = await HttpClient.GetFromJsonAsync<MinimapRouteResponse>(
-                    $"Api/MinimapRoute?clipDirectoryPath={Uri.EscapeDataString(clip.DirectoryPath)}",
-                    load.Token)
-                    ?? new MinimapRouteResponse();
-            }
-            catch (OperationCanceledException) when (load.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Minimap route load failed: {ex.Message}");
-                route = new MinimapRouteResponse
-                {
-                    FallbackLocation = clip.Event?.GetStreetAndCity() ?? ""
-                };
-            }
-        }
-
-        if (!load.IsCancellationRequested && _instance != null)
-        {
-            await _instance.InvokeVoidAsync("setRoute", route, clip?.DirectoryPath);
-        }
+        await _instance.InvokeVoidAsync("loadRoute", clip?.DirectoryPath, clip?.Event?.GetStreetAndCity());
     }
 
     public async ValueTask DisposeAsync()
     {
-        _routeLoad?.Cancel();
         try
         {
             if (_instance != null)

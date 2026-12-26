@@ -1,4 +1,5 @@
 ﻿@import "z-index";
+@import "phone";
 
 .viewer {
     position: relative;
@@ -16,6 +17,7 @@
         display: flex;
         justify-content: center;
         align-items: center;
+        container: cameras / size; // for the @container rules below
     }
 
     // 6-up grid layout
@@ -196,6 +198,119 @@
         display: inline-block;
     }
 
+    // Not much wider than high, as on a phone: the first camera over the full width, the others in rows below it (PortraitTiles in
+    // ClipViewer.TileLayout.cs), all in the shape of the video, so that nothing is left black between them.
+    @container cameras (max-aspect-ratio: 13/10) or (max-width: 440px) {
+        .video-grid,
+        .video-grid ~ * {
+            --grid-width: min(100cqw, (100cqh - 8px) * var(--video-ratio, 1.54) / var(--portrait-rows));
+            --first-height: calc(var(--grid-width) / var(--video-ratio, 1.54));
+            --grid-height: calc(var(--first-height) * var(--portrait-rows) + 8px);
+        }
+
+        .video-grid.fullscreen-active,
+        .video-grid.fullscreen-active ~ * {
+            --grid-width: min(100cqw, 100cqh * var(--video-ratio, 1.54));
+            --grid-height: var(--first-height);
+        }
+
+        // At the top, so that the free room is in one piece: the HUD lies there when it fits
+        .video-grid {
+            align-self: flex-start;
+            background: none;
+        }
+
+        .video-grid.fullscreen-active {
+            padding: 0;
+        }
+
+        .video-grid.fullscreen-active .grid-tile.is-fullscreen {
+            inset: 0 calc((100cqw - var(--grid-width)) / 2) auto;
+            width: auto;
+            height: var(--grid-height);
+        }
+
+        .fullscreen-close {
+            right: calc((100cqw - var(--grid-width)) / 2 + 4px);
+        }
+
+        .video-grid:not(.fullscreen-active) {
+            // !important: over the inline style of the wide layout
+            grid-template: none / repeat(6, minmax(0, 1fr)) !important;
+            grid-auto-rows: auto !important;
+            gap: 4px;
+            width: var(--grid-width);
+            height: auto;
+            padding: 0;
+
+            .grid-tile {
+                grid-row: auto !important;
+                grid-column: var(--portrait-column) !important;
+                order: var(--portrait-order);
+                height: auto;
+                aspect-ratio: var(--video-ratio, 1.54);
+                border-radius: 4px;
+            }
+
+            .grid-tile.is-hidden {
+                display: none;
+            }
+        }
+
+        .sei-hud-root {
+            --fits-below: calc((100cqh - var(--grid-height) - 60px) * 999); // far above or far below zero
+            top: clamp(0px, var(--fits-below), var(--grid-height));
+        }
+
+        // The small map lies on the corner of the first camera,
+        .sei-minimap-overlay.is-grid-mode {
+            left: calc((100cqw - var(--grid-width)) / 2 + 8px);
+            bottom: calc(100cqh - var(--first-height) + 8px);
+        }
+
+        // below the only one, as large as there is room below the HUD,
+        .sei-minimap-overlay.is-fullscreen-mode {
+            --room: calc(100cqh - var(--grid-height) - 108px);
+            --fits-below: calc((var(--room) - 80px) * 999);
+            --disc: max(min(var(--room), 60cqw), clamp(0px, 0px - var(--fits-below), 0.26 * var(--grid-width)));
+            left: clamp((100cqw - var(--grid-width)) / 2 + 8px, var(--fits-below), 50cqw - var(--disc) / 2);
+            bottom: clamp(8px, 0px - var(--fits-below), 100cqh - var(--grid-height) + 8px);
+            width: var(--disc);
+            min-height: calc(var(--room) + 34px);
+        }
+
+        // or in the cell that four cameras leave free
+        &.cameras-4 .sei-minimap-overlay.is-grid-mode:not([hidden]) {
+            left: calc((100cqw - var(--grid-width)) / 2);
+            bottom: calc(100cqh - var(--grid-height));
+            width: calc(var(--grid-width) / 2);
+            height: calc(var(--first-height) / 2);
+            display: flex;
+            align-items: center;
+
+            .sei-minimap {
+                align-items: center;
+            }
+
+            .sei-minimap__disc {
+                width: calc(var(--first-height) / 2 - 36px);
+            }
+
+            @container (max-height: 360px) {
+                .sei-minimap__north {
+                    display: none; // would lie on the car
+                }
+            }
+        }
+
+        // Nothing to show there: the last camera goes to the middle
+        &.cameras-4:has(.sei-minimap-overlay[hidden], .sei-minimap.is-fallback.is-unknown) .video-grid:not(.fullscreen-active) .grid-tile.is-last {
+            grid-column: 1 / -1 !important;
+            justify-self: center;
+            width: calc(50% - 2px);
+        }
+    }
+
     .tile-label__trigger-dot {
         display: inline-block;
         width: 8px;
@@ -223,11 +338,6 @@
             align-items: center;
             justify-content: center;
             gap: 6px;
-
-            .grid-toggle-wrapper {
-                margin-left: auto;
-                display: inline-flex;
-            }
         }
 
         .seeker-slider-container {
@@ -266,6 +376,7 @@
 
             .slider-container {
                 margin: 0 15px;
+                touch-action: none; // see followTouch in site.js
                 position: relative;
                 flex-grow: 1;
                 display: flex;
@@ -445,6 +556,534 @@
             .slider-container {
                 padding: 4px 0;
             }
+        }
+    }
+}
+
+.playhead-time,
+.export-hint .short {
+    display: none;
+}
+
+// Large enough for a finger, also on a tablet
+@media #{$phone}, (pointer: coarse) {
+    .viewer {
+        .fullscreen-close {
+            top: 4px;
+            width: 44px;
+            height: 44px;
+            padding: 0;
+            font-size: 20px;
+        }
+
+        .play-pause .mud-icon-button {
+            min-width: 44px;
+            min-height: 44px;
+        }
+
+        .slider-container {
+            height: 44px;
+        }
+
+        .mud-slider,
+        .mud-slider-container,
+        .mud-slider-input {
+            height: 100%;
+        }
+
+        .controls .seeker-slider-container .segment-marker {
+            top: 14px;
+        }
+    }
+}
+
+@media #{$phone} {
+    // MudBlazor would place it below its button, partly beside the screen
+    .speed-menu.mud-popover-open {
+        right: 8px;
+        left: auto !important;
+    }
+
+    .viewer {
+        .tile-label {
+            padding: 3px;
+        }
+
+        .tile-label__text {
+            padding: 2px 5px;
+            font-size: 11px;
+            letter-spacing: 0;
+        }
+
+        // While the camera shrinks back into its place, the others are there again already
+        .video-grid:not(.fullscreen-active) ~ .fullscreen-close,
+        .video-grid:not(.fullscreen-active) ~ .is-fullscreen-mode {
+            visibility: hidden;
+        }
+
+        .sei-hud-root {
+            padding: 6px;
+        }
+
+        // The name of the street may be longer than the map is wide
+        .sei-minimap-overlay.is-grid-mode {
+            width: calc(0.45 * var(--grid-width));
+
+            .sei-minimap {
+                align-items: flex-start;
+            }
+
+            .sei-minimap__disc {
+                width: clamp(72px, 0.26 * var(--grid-width), 112px);
+            }
+        }
+
+        .sei-minimap__plate,
+        .sei-minimap__fallback {
+            width: max-content;
+            min-height: 0;
+            max-width: 100%;
+        }
+
+        .sei-minimap-overlay.is-fullscreen-mode {
+            .sei-minimap {
+                align-items: flex-start;
+            }
+
+            .sei-minimap__plate,
+            .sei-minimap__fallback {
+                max-width: 45cqw;
+                margin: 0 auto; // in the middle, but never out of the picture on the left
+            }
+        }
+
+        .sei-minimap__street,
+        .sei-minimap__fallback-secondary {
+            font-size: 11px;
+        }
+
+        .sei-minimap__fallback {
+            padding: 5px 10px;
+        }
+
+        .sei-minimap.is-fallback.is-unknown {
+            display: none;
+        }
+
+        .sei-hud-bar {
+            gap: 4px;
+            height: 48px;
+            min-height: 0;
+            max-width: none;
+            padding: 4px 10px;
+            background: rgba(20, 20, 26, 0.65); // also readable beside the picture, in light mode
+        }
+
+        .sei-hud-chip {
+            width: 38px;
+            min-width: 38px;
+            height: 38px;
+            min-height: 38px;
+            border-radius: 12px;
+        }
+
+        .blinker-chip::before {
+            width: 38px;
+        }
+
+        .sei-hud-cluster.left,
+        .sei-hud-cluster.right {
+            min-width: 0;
+        }
+    }
+
+    .viewer .controls {
+        padding: 0 0 4px;
+        background: none !important; // no edge between the cameras and the controls
+
+        .play-pause {
+            gap: 0;
+            width: 100%;
+            max-width: 480px;
+
+            > * {
+                display: flex;
+                flex: 0 0 20%; // the five that are used most, the others below them
+                justify-content: center;
+                align-items: center;
+                order: 1;
+            }
+
+            > .mud-icon-button {
+                order: 0;
+            }
+
+            > .grid-mode {
+                display: none; // one layout for both modes
+            }
+
+            .mud-icon-button {
+                height: 44px;
+                padding: 0;
+                border: none;
+            }
+
+            // The button may be the last one before the edge of the screen
+            .playback-speed-badge .mud-badge {
+                inset: -3px auto auto 50%;
+                height: 16px;
+                padding: 2px 5px;
+                font-size: 11px;
+                transform: translateX(-50%);
+            }
+
+            .play-button {
+                height: 56px;
+                color: var(--mud-palette-text-primary);
+
+                .mud-icon-root {
+                    font-size: 3.25rem;
+                }
+            }
+        }
+
+        .long {
+            display: none;
+        }
+
+        .export-hint {
+            order: -4;
+            margin: 0 !important;
+            padding: 0 10px;
+            background: none;
+            color: inherit;
+            font-size: 12px;
+
+            .mud-alert-icon {
+                display: none;
+            }
+
+            .mud-alert-message {
+                padding: 4px 0 0;
+            }
+
+            .short {
+                display: inline;
+            }
+
+            &:has(~ .export-interval-chips) {
+                display: none;
+            }
+        }
+
+        .timeline-info-bar {
+            display: grid !important;
+            grid-template: "start end add" "duration duration add" / auto auto 1fr;
+            gap: 2px 10px !important;
+            order: -3;
+            margin: 0 !important;
+            padding: 4px 10px;
+            border: none;
+            background: none;
+
+            > div {
+                display: contents !important;
+            }
+
+            .timeline-label {
+                line-height: 20px;
+                letter-spacing: 0;
+                font-variant-numeric: tabular-nums;
+            }
+
+            .playhead {
+                display: none; // below the timeline
+            }
+
+            .timeline-label.export-start {
+                color: color-mix(in srgb, #2196f3 70%, var(--mud-palette-text-primary));
+            }
+
+            .timeline-label.export-end {
+                color: color-mix(in srgb, #f44336 70%, var(--mud-palette-text-primary));
+            }
+
+            .export-duration {
+                grid-area: duration;
+            }
+
+            .mud-button {
+                grid-area: add;
+                justify-self: end;
+                height: 44px;
+                padding: 0 8px;
+                white-space: nowrap;
+            }
+        }
+
+        // One line that can be moved sideways, however many there are
+        .export-interval-chips {
+            order: -2;
+            flex-shrink: 0;
+            flex-wrap: nowrap !important;
+            margin: 0 !important;
+            padding: 0 10px;
+            overflow-x: auto;
+
+            > * {
+                flex-shrink: 0;
+            }
+
+            .mud-chip {
+                height: 32px;
+                margin: 4px 0;
+                border-radius: 16px;
+            }
+
+            .mud-chip-close-button::before {
+                content: "";
+                position: absolute;
+                inset: -13px;
+            }
+        }
+
+        // The timeline over the full width, right below the cameras. The times lie below it.
+        .seeker-slider-container {
+            display: grid;
+            grid-template: "strip strip strip" 34px "start now end" 16px / 1fr auto 1fr;
+            order: -1;
+            padding: 0 24px; // a drag from the first or last second does not begin where the browser goes back
+            font-size: 12px;
+            line-height: 16px;
+            font-variant-numeric: tabular-nums;
+
+            .slider-container {
+                grid-area: strip;
+                margin: 0;
+            }
+
+            // Room for the heads of the markers above the knob, and for the times below the marked part
+            &.export-mode {
+                grid-template-rows: 54px 16px;
+
+                .slider-container {
+                    height: 52px;
+                    padding: 0;
+                }
+
+                .segment-marker {
+                    top: 18px;
+                }
+            }
+
+            // The whole height for a finger
+            .export-range-marker {
+                width: 44px;
+                padding: 8px 0 4px;
+
+                &.export-start-marker {
+                    align-items: flex-end;
+                    padding-right: 19px;
+                    transform: translateX(-24px);
+                }
+
+                &.export-end-marker {
+                    align-items: flex-start;
+                    padding-left: 21px;
+                    transform: translateX(-22px);
+                }
+
+                .marker-handle::before {
+                    top: -8px;
+                    width: 18px;
+                    height: 18px;
+                }
+            }
+
+            .current-time-container {
+                margin-left: -14px;
+            }
+
+            .playhead-time {
+                display: block;
+                font-weight: 500;
+            }
+
+            .time-container {
+                margin-right: -14px;
+                text-align: right;
+            }
+
+            .current-time-container,
+            .time-container {
+                opacity: 0.7;
+            }
+        }
+    }
+}
+
+// Wide enough for all nine buttons in one row
+@media (min-width: 412px) and (max-width: 599px) {
+    .viewer .controls .play-pause {
+        flex-wrap: nowrap;
+
+        > * {
+            flex: 1 1 0;
+        }
+
+        > .overlay-toggle {
+            order: -1;
+        }
+    }
+}
+
+// Too narrow for that: an export leaves out what it has its own settings for
+@media (max-width: 411px), #{$phone-sideways} {
+    .viewer:has(.export-mode) {
+        .play-pause {
+            flex-wrap: nowrap;
+
+            > * {
+                flex: 1 1 0;
+                min-width: 0;
+            }
+        }
+
+        .overlay-toggle,
+        .playback-speed-badge,
+        .sei-hud-root {
+            display: none !important;
+        }
+    }
+}
+
+// A phone held sideways: the cameras over the full height, the controls beside them
+@media #{$phone-sideways} {
+    .viewer {
+        --columns: 3;
+        --rows: 3;
+        --first: 2; // columns and rows of the first camera
+        --stage-height: calc(100dvh - var(--mud-appbar-height));
+        flex-direction: row;
+
+        &.cameras-4 {
+            --columns: 4;
+            --first: 3;
+        }
+
+        &.cameras-3 {
+            --rows: 2;
+        }
+
+        &.cameras-2 {
+            --columns: 2;
+            --rows: 1;
+            --first: 1;
+        }
+
+        &.cameras-1,
+        &:has(.fullscreen-active) {
+            --columns: 1;
+            --rows: 1;
+            --first: 1;
+        }
+
+        // One camera covers the top bar too
+        &:has(.fullscreen-active) {
+            --stage-height: 100dvh;
+            position: fixed;
+            inset: 0;
+            z-index: 1301;
+            background: var(--mud-palette-background);
+        }
+
+        .video-container {
+            --shape: calc(var(--video-ratio, 1.54) * var(--columns) / var(--rows));
+            container-name: none; // not the rules for upright
+            flex: 0 1 calc(var(--stage-height) * var(--shape));
+            overflow: visible;
+        }
+
+        .video-grid,
+        .video-grid ~ * {
+            --grid-width: calc(100cqw * var(--first) / var(--columns)); // of the first camera, for the size of the small map
+        }
+
+        .sei-minimap-overlay {
+            left: 8px;
+            bottom: calc((100cqh + 100cqw / var(--shape)) / 2 - 100cqw / var(--shape) * var(--first) / var(--rows) + 8px);
+        }
+
+        .video-grid {
+            padding: 0;
+            background: none;
+        }
+
+        .video-grid:not(.fullscreen-active) {
+            // !important: over the inline style of the wide layout
+            grid-template: repeat(var(--rows), minmax(0, 1fr)) / repeat(var(--columns), minmax(0, 1fr)) !important;
+            gap: 4px;
+            width: 100%;
+            height: calc(100cqw / var(--shape));
+
+            .grid-tile {
+                grid-area: auto !important;
+                order: var(--portrait-order);
+                border-radius: 4px;
+            }
+
+            .is-first {
+                grid-area: 1 / 1 / span var(--first) / span var(--first) !important;
+            }
+
+            .grid-tile.is-hidden {
+                display: none;
+            }
+        }
+
+        .controls {
+            flex: 1 0 236px;
+            justify-content: flex-end;
+
+            .export-hint {
+                display: none;
+            }
+
+            .timeline-info-bar {
+                grid-template: "start end" "duration duration" "add add" / auto 1fr;
+
+                .mud-button {
+                    justify-self: stretch;
+                }
+            }
+        }
+
+        // Above the controls, on two lines
+        .sei-hud-root {
+            left: 100cqw;
+            width: calc(100vw - 100cqw);
+        }
+
+        .sei-hud-bar {
+            display: grid;
+            grid-template: "left speed speed right" 42px "gear brake wheel throttle" 38px / 38px 38px 38px 38px;
+            gap: 4px 8px;
+            height: auto;
+            border-radius: 20px;
+        }
+
+        .sei-hud-inner,
+        .sei-hud-inner-row,
+        .sei-hud-cluster:not(.center) {
+            display: contents;
+        }
+
+        .sei-hud-cluster.center {
+            grid-area: speed;
+        }
+
+        .sei-hud-chip.right {
+            grid-area: right;
         }
     }
 }

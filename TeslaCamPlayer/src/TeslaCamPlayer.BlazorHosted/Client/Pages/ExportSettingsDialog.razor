@@ -3,7 +3,7 @@
 <MudDialog DefaultFocus="DefaultFocus.Element" Class="pa-2" MaxWidth="MaxWidth.Medium" FullWidth="true">
     <DialogContent>
         <div class="mt-2">
-            <div class="d-flex flex-column" style="gap: 12px;">
+            <div class="export-options">
                 <MudSelect T="string" Label="Format" @bind-Value="Format">
                     <MudSelectItem Value='@("mp4")'>MP4 (H.264)</MudSelectItem>
                     <MudSelectItem Value='@("mov")'>MOV (H.264)</MudSelectItem>

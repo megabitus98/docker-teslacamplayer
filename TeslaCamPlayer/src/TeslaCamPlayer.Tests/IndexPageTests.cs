@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.Web.Virtualization;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
 using MudBlazor;
 using MudBlazor.Services;
 using Newtonsoft.Json;
@@ -20,6 +21,7 @@ using TeslaCamPlayer.BlazorHosted.Client.Components;
 using TeslaCamPlayer.BlazorHosted.Client.Models;
 using TeslaCamPlayer.BlazorHosted.Client.Pages;
 using TeslaCamPlayer.BlazorHosted.Client.Services;
+using TeslaCamPlayer.BlazorHosted.Client.Shared;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 using Xunit;
 using Index = TeslaCamPlayer.BlazorHosted.Client.Pages.Index;
@@ -36,6 +38,7 @@ public sealed class IndexPageTests : IAsyncLifetime
     private readonly LibraryServer _server = new();
     private readonly BunitJSModuleInterop _player;
     private readonly BunitJSModuleInterop _map;
+    private readonly TaskCompletionSource _firstPage = new();
 
     public IndexPageTests()
     {
@@ -46,9 +49,9 @@ public sealed class IndexPageTests : IAsyncLifetime
         _context.JSInterop.Mode = JSRuntimeMode.Loose;
         _context.JSInterop.Setup<MudBlazor.Interop.BoundingClientRect>("mudElementRef.getBoundingClientRect", _ => true)
             .SetResult(new MudBlazor.Interop.BoundingClientRect { Height = 600 });
-        _player = _context.JSInterop.SetupModule("./js/dashcam/event-player.js?v=0.7.1").SetupModule("createEventPlayer", _ => true);
+        _player = _context.JSInterop.SetupModule("./js/dashcam/event-player.js?v=1.0.0").SetupModule("createEventPlayer", _ => true);
         _player.Mode = JSRuntimeMode.Loose;
-        _map = _context.JSInterop.SetupModule("./js/event-map.mjs?v=0.8.0").SetupModule("createEventMap", _ => true);
+        _map = _context.JSInterop.SetupModule("./js/event-map.mjs?v=1.0.0").SetupModule("createEventMap", _ => true);
         _map.Mode = JSRuntimeMode.Loose;
     }
 
@@ -75,6 +78,39 @@ public sealed class IndexPageTests : IAsyncLifetime
 
         _server.Dates.SetResult();
         page.WaitForAssertion(() => Assert.Contains(page.FindAll(".mud-picker-calendar-day"), day => day.HasAttribute("disabled")));
+    }
+
+    // Drawing what is in the drawer takes over a second without a JIT compiler, and on a phone it is closed
+    [Fact]
+    public async Task OnAPhone_TheEventIsOpened_BeforeTheClosedDrawerIsDrawn()
+    {
+        OnAPhone();
+        _server.Held["/Api/GetClipsPaged"] = _firstPage.Task;
+        var page = _context.Render<Index>();
+        await EventuallyAsync(() => Assert.Contains("/Api/GetClipsPaged", _server.Requests));
+        Assert.Empty(page.FindComponents<MudDatePicker>());
+
+        _firstPage.SetResult();
+        await EventuallyAsync(() => Assert.Equal([LibraryServer.PathOf(0)], OpenedPaths()));
+        Assert.Empty(page.FindComponents<MudDatePicker>());
+
+        page.WaitForAssertion(() => Assert.Equal(LibraryServer.ClipAt(0).StartDate.Date, page.FindComponent<MudDatePicker>().Instance.Date));
+        page.WaitForAssertion(() => Assert.NotEmpty(page.FindAll(".event .date")));
+    }
+
+    [Fact]
+    public async Task OnAPhone_TheDrawerIsDrawnAtOnce_WhenItIsOpenedEarly()
+    {
+        OnAPhone();
+        _server.Held["/Api/GetClipsPaged"] = _firstPage.Task;
+        var page = _context.Render<Index>();
+        await EventuallyAsync(() => Assert.Contains("/Api/GetClipsPaged", _server.Requests));
+
+        page.Find(".mud-appbar button").Click();
+
+        page.WaitForAssertion(() => Assert.NotEmpty(page.FindComponents<MudDatePicker>())); // the click waits for a render that is still running
+        _firstPage.SetResult();
+        page.WaitForAssertion(() => Assert.NotEmpty(page.FindAll(".event--active .date")));
     }
 
     [Fact]
@@ -420,6 +456,56 @@ public sealed class IndexPageTests : IAsyncLifetime
         Assert.Equal(LibraryServer.PathOf(Enumerable.Range(0, 1000).First(row => LibraryServer.DayOf(row) == day)), ActivePath(page));
     }
 
+    [Theory]
+    [InlineData(0)] // the day that is open
+    [InlineData(2)]
+    public async Task OnAPhone_TheCalendarIsFoldedAway_UntilItIsWanted(int daysAgo)
+    {
+        _context.JSInterop.Setup<bool>("matchesMedia", call => call.Arguments[0]!.ToString()!.Contains("max-width: 599px")).SetResult(true);
+        var page = await RenderAsync();
+        Assert.Empty(page.FindAll(".browser-date-picker"));
+
+        await page.InvokeAsync(() => CallAsync(page, "SetActiveClip", LibraryServer.ClipAt(3)));
+        page.Find("button[aria-label='Calendar']").Click();
+        page.WaitForAssertion(() => Assert.Equal(LibraryServer.DayOf(3), page.FindComponent<MudDatePicker>().Instance.Date));
+        Assert.Equal(LibraryServer.PathOf(3), ActivePath(page)); // showing its day opens nothing
+
+        var day = LibraryServer.DayOf(3).AddDays(-daysAgo);
+        await page.InvokeAsync(() => page.FindAll(".mud-picker-calendar-day:not(.mud-hidden)").Single(button => button.TextContent.Trim() == day.Day.ToString()).Click());
+
+        page.WaitForAssertion(() => Assert.Empty(page.FindAll(".browser-date-picker")));
+        await EventuallyAsync(() => Assert.Equal(day, LibraryServer.DayOf(Enumerable.Range(0, 1000).First(row => LibraryServer.PathOf(row) == ActivePath(page)))));
+    }
+
+    [Theory]
+    [InlineData(440, "mud-drawer--closed")]
+    [InlineData(1600, "mud-drawer--open")]
+    public async Task APickedEvent_ClosesTheDrawer_OnlyWhereItCoversThePlayer(int width, string expected)
+    {
+        _context.JSInterop.Setup<BrowserWindowSize>("mudResizeListener.getBrowserWindowSize").SetResult(new BrowserWindowSize { Width = width, Height = 800 });
+        var page = await RenderAsync();
+        if (width == 440)
+            page.Find("button[aria-label='Events']").Click();
+        Assert.Contains("mud-drawer--open", page.Find(".mud-drawer").ClassName);
+
+        page.FindAll(".event")[2].Click();
+
+        page.WaitForAssertion(() => Assert.Contains(expected, page.Find(".mud-drawer").ClassName));
+        await EventuallyAsync(() => Assert.Equal(LibraryServer.PathOf(2), OpenedPaths().Last()));
+    }
+
+    // The first render of a phone without a just-in-time compiler is on the screen for seconds.
+    [Fact]
+    public void TheFirstRender_IsAlreadyDark_WhenTheSystemIs()
+    {
+        _context.JSInterop.Setup<bool>("matchesMedia", "(prefers-color-scheme: dark)").SetResult(true);
+
+        var layout = _context.Render<MainLayout>();
+
+        Assert.True(layout.FindComponent<MudThemeProvider>().Instance.IsDarkMode);
+        Assert.Equal(1, layout.RenderCount);
+    }
+
     // It is listed by its last minute, so the calendar goes by that as well.
     [Fact]
     public async Task AnEventAcrossMidnight_BelongsToTheLaterDay()
@@ -659,6 +745,31 @@ public sealed class IndexPageTests : IAsyncLifetime
 
         dialogs.Find(".event-map__panel button").Click();
         dialogs.WaitForAssertion(() => Assert.Empty(dialogs.FindAll(".event-map__panel")));
+        dialogs.Find("button[aria-label='Show all events']").Click();
+        Assert.Equal(["clearMark", "showAll"], _map.Invocations.Select(call => call.Identifier));
+    }
+
+    // On a slow connection. What arrives late must neither crash the page nor stay in the browser's memory.
+    [Theory]
+    [InlineData("import", "released")]
+    [InlineData("createEventMap", "released dispose released released")]
+    [InlineData(null, "dispose released released")]
+    public async Task TheMap_CanBeClosedAtAnyTime(string late, string expectedCalls)
+    {
+        var script = new LateMapScript(_context.JSInterop.JSRuntime, late);
+        _context.Services.AddSingleton<IJSRuntime>(script);
+        var dialogs = _context.Render<MudDialogProvider>();
+        var page = await RenderAsync();
+        page.Find("button[aria-label='Map of all events']").Click();
+        dialogs.WaitForAssertion(() => Assert.NotEmpty(dialogs.FindAll(".event-map")));
+        await EventuallyAsync(() => Assert.Equal(late ?? "createEventMap", script.LastCall));
+
+        dialogs.Find("button[aria-label=Close]").Click();
+        dialogs.WaitForAssertion(() => Assert.Empty(dialogs.FindAll(".event-map")));
+        await dialogs.InvokeAsync(script.Arrive);
+
+        await EventuallyAsync(() => Assert.Equal(expectedCalls, string.Join(' ', script.CallsAtTheEnd)));
+        Assert.False(_context.Renderer.UnhandledException.IsCompleted);
     }
 
     [Fact]
@@ -685,13 +796,15 @@ public sealed class IndexPageTests : IAsyncLifetime
     [Fact]
     public async Task WithNothingTicked_TheMapIsEmpty()
     {
-        var (_, dialogs) = await OpenMapAsync();
+        var (page, dialogs) = await OpenMapAsync();
         dialogs.Find("button[aria-label='Filter events']").Click();
 
         foreach (var kind in new[] { "Dashcam", "Sentry", "Recent" })
             await TickAsync(dialogs, kind, false);
 
         Assert.Null(MapQueries().Last());
+        dialogs.Find("button[aria-label=Close]").Click();
+        page.WaitForAssertion(() => Assert.Empty(page.FindAll(".events-list .event"))); // as when the list's own filter has nothing ticked
     }
 
     [Fact]
@@ -750,6 +863,9 @@ public sealed class IndexPageTests : IAsyncLifetime
             Assert.DoesNotContain("mud-dialog-content", dialogs.Markup);
     }
 
+    private void OnAPhone()
+        => _context.JSInterop.Setup<bool>("matchesMedia", "(max-width: 959.98px)").SetResult(true);
+
     private async Task<IRenderedComponent<Index>> RenderAsync()
     {
         var page = _context.Render<Index>();
@@ -794,6 +910,40 @@ public sealed class IndexPageTests : IAsyncLifetime
 
     private static EventLocation[] Locations(params int[] rows)
         => rows.Select(row => new EventLocation { Path = LibraryServer.PathOf(row), Date = LibraryServer.ClipAt(row).Event.Timestamp, Kind = EventKind.SentryAcceleration }).ToArray();
+
+    /// <summary>The browser with a script of the map (which is also its module and its map) that can be late.</summary>
+    private sealed class LateMapScript(IJSRuntime others, string late) : IJSRuntime, IJSObjectReference
+    {
+        private readonly TaskCompletionSource _arrival = new();
+
+        public string LastCall { get; private set; }
+        public List<string> CallsAtTheEnd { get; } = new();
+
+        public void Arrive() => _arrival.SetResult();
+
+        public async ValueTask<T> InvokeAsync<T>(string identifier, object[] args)
+        {
+            if (identifier == "dispose")
+                CallsAtTheEnd.Add(identifier);
+            else if (identifier == "createEventMap")
+                _ = ((DotNetObjectReference<EventMapDialog>)args[1]).Value; // throws when it is disposed, as in the browser
+            else if (identifier != "import" || !((string)args[0]).Contains("event-map"))
+                return await others.InvokeAsync<T>(identifier, args);
+
+            LastCall = identifier;
+            if (identifier == late)
+                await _arrival.Task;
+            return identifier == "dispose" ? default : (T)(object)this;
+        }
+
+        public ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken cancellationToken, object[] args) => InvokeAsync<T>(identifier, args);
+
+        public ValueTask DisposeAsync()
+        {
+            CallsAtTheEnd.Add("released");
+            return ValueTask.CompletedTask;
+        }
+    }
 
     // WaitForAssertion looks again only when something is rendered, and opening an event ends with a call to the player
     private static async Task EventuallyAsync(Action assertion)

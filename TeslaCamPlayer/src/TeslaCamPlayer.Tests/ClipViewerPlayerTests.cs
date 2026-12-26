@@ -24,7 +24,7 @@ public sealed class ClipViewerPlayerTests : IAsyncLifetime
     {
         _context.Services.AddMudServices();
         _context.JSInterop.Mode = JSRuntimeMode.Loose;
-        var module = _context.JSInterop.SetupModule("./js/dashcam/event-player.js?v=0.7.1");
+        var module = _context.JSInterop.SetupModule("./js/dashcam/event-player.js?v=1.0.0");
         _player = module.SetupModule("createEventPlayer", _ => true);
         _player.Mode = JSRuntimeMode.Loose;
     }

@@ -20,7 +20,7 @@ public partial class ClipViewer
     {
         try
         {
-            var module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/dashcam/event-player.js?v=0.7.1");
+            var module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/dashcam/event-player.js?v=1.0.0");
             _player.TrySetResult(await module.InvokeAsync<IJSObjectReference>("createEventPlayer", _gridElement, _objRef));
         }
         catch (Exception ex)
@@ -57,6 +57,7 @@ public partial class ClipViewer
             return;
         }
 
+        var (wasPlaying, wasBuffering, lastSegment) = (_isPlaying, _isBuffering, _currentSegment);
         _isBuffering = isBuffering;
         _currentSegment = _clip.Segments.MinBy(s =>
             Math.Abs((s.StartDate - _clip.StartDate).TotalSeconds - segmentStartSeconds)) ?? _currentSegment;
@@ -68,7 +69,11 @@ public partial class ClipViewer
             _timelineValue = Math.Clamp(clipSeconds, 0, _timelineMaxSeconds);
         }
 
-        StateHasChanged();
+        // Mostly it is only the slider that moves. Drawing the buttons as well took a sixth of the time of a browser without JIT compiler.
+        if (!IsExportMode && _timelinePart != null && (wasPlaying, wasBuffering, lastSegment) == (_isPlaying, _isBuffering, _currentSegment))
+            _timelinePart.Render();
+        else
+            StateHasChanged();
     }
 
     private Task SetPlaybackSpeedAsync(double speed)

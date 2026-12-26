@@ -21,6 +21,7 @@ public partial class Index
     private int _totalClipCount;
     private bool _listWasEmpty; // for any of the requests since the last reload
     private bool _isInitialLoading = true;
+    private bool _showsBrowser;
     private bool _hasShownRows;
 
     // Null until it is loaded: then no day is disabled yet
@@ -34,7 +35,7 @@ public partial class Index
     {
         try
         {
-            if (_loadedClips.Count > 0)
+            if (_hasShownRows && _loadedClips.Count > 0)
             {
                 // Dragging the scrollbar passes hundreds of rows. Only those where it stops are worth a
                 // request; the others are cancelled in the meantime.
@@ -93,7 +94,7 @@ public partial class Index
             url += $"&fromDate={fromDate:O}";
         }
 
-        var response = await HttpClient.GetFromNewtonsoftJsonAsync<ClipPagedResponse>(url, cancellationToken) ?? new ClipPagedResponse();
+        var response = await HttpClient.GetJsonAsync<ClipPagedResponse>(url, cancellationToken) ?? new ClipPagedResponse();
 
         // Row numbers of the whole list, for the scroll position and Previous/Next
         for (var i = 0; i < response.Items.Length && fromDate == null; i++)
@@ -129,13 +130,29 @@ public partial class Index
 
     private async Task InitializeClipsAsync()
     {
-        // Shows the list, which loads itself, and the calendar. The dates only say which days to disable.
         _isInitialLoading = false;
-        StateHasChanged();
+        if (_isBrowserCollapsed) // the drawer is open
+            ShowBrowser();
 
         await Task.Yield(); // opening an event needs the rendered page
-        _ = KeepEventOpenAsync(); // may ask the user something, or take minutes for an encrypted event
-        await LoadAvailableDatesAsync();
+        var opening = KeepEventOpenAsync(); // may ask the user something, or take minutes for an encrypted event
+        var dates = LoadAvailableDatesAsync(); // asked for now, as six videos can keep all connections of the browser busy
+        if (!_showsBrowser)
+        {
+            // On a phone the drawer is closed. Drawing what is in it can take a second or two, in which the event
+            // could not be opened, nor its first picture be shown.
+            await Task.WhenAny(opening, Task.Delay(3000));
+            await Task.Delay(1000);
+        }
+
+        await dates;
+        ShowBrowser();
+    }
+
+    /// <summary>Shows the list, which loads itself, and the calendar. The dates only say which days to disable.</summary>
+    private void ShowBrowser()
+    {
+        _showsBrowser = true;
         StateHasChanged();
     }
 
@@ -144,7 +161,7 @@ public partial class Index
         try
         {
             var dates = _eventFilter.SelectedKinds().Any()
-                ? await HttpClient.GetFromNewtonsoftJsonAsync<DateTime[]>("Api/GetAvailableDates?" + _eventFilter.ToQuery().TrimStart('&'))
+                ? await HttpClient.GetJsonAsync<DateTime[]>("Api/GetAvailableDates?" + _eventFilter.ToQuery().TrimStart('&'))
                 : null;
             _eventDates = dates?.ToHashSet() ?? new HashSet<DateTime>();
         }
@@ -160,6 +177,23 @@ public partial class Index
 
     private bool IsDateDisabledFunc(DateTime date)
         => _eventDates?.Contains(date) == false;
+
+    private void ToggleCalendar()
+    {
+        _showCalendar = !_showCalendar;
+        _datePicker = null;
+        _setDatePickerInitialDate = false;
+    }
+
+    private async Task DayClicked(DateTime day)
+    {
+        if (!_isPhone)
+            return;
+
+        ToggleCalendar();
+        if (_activeClip != null && day == CalendarDay(_activeClip)) // no other day is picked, see DatePicked
+            await ShowActiveRowAsync(); // after the list has got its room back
+    }
 
     private class ScrollToOptions
     {
@@ -178,7 +212,7 @@ public partial class Index
         try
         {
             // The row of the newest event that is not after this day
-            var index = await HttpClient.GetFromNewtonsoftJsonAsync<int>($"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}{_eventFilter.ToQuery()}");
+            var index = await HttpClient.GetJsonAsync<int>($"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}{_eventFilter.ToQuery()}");
             if (await GetRowAsync(index) is { } clip && CalendarDay(clip) == pickedDate)
                 await OpenAndShowAsync(clip);
         }
@@ -204,7 +238,7 @@ public partial class Index
 
     private async Task ScrollListToActiveClip()
     {
-        if (_activeClip == null || await FindActiveIndexAsync() is not { } index)
+        if (_activeClip == null || !_showsBrowser || await FindActiveIndexAsync() is not { } index)
             return;
 
         var listBoundingRect = await _eventsList.MudGetBoundingClientRectAsync();
@@ -227,6 +261,9 @@ public partial class Index
     {
         try
         {
+            if (_datePicker == null)
+                return;
+
             var scrollTop = await JsRuntime.InvokeAsync<double>("getProperty", _eventsList, "scrollTop");
             var listBoundingRect = await _eventsList.MudGetBoundingClientRectAsync();
             var centerScrollPosition = scrollTop + listBoundingRect.Height / 2;
@@ -236,7 +273,7 @@ public partial class Index
             if (_loadedClips.TryGetValue(Math.Min(_totalClipCount - 1, itemIndex), out var atClip))
             {
                 _ignoreDatePicked = CalendarDay(atClip);
-                await _datePicker.GoToDate(CalendarDay(atClip));
+                await InvokeAsync(() => _datePicker?.GoToDate(CalendarDay(atClip)) ?? Task.CompletedTask); // it can be folded away meanwhile
             }
             else
             {

@@ -63,6 +63,17 @@ public sealed class EventVideoEndpointTests : IDisposable
         Assert.NotEmpty(first.Headers.ETag.ToString());
     }
 
+    [Fact]
+    public async Task ALongRangeWithAnEnd_IsAnsweredInPartsToo()
+    {
+        var first = await GetAsync(Safari, $"bytes=0-{3 * PartSize / 2}"); // Safari names the last byte of the file
+        var probe = await GetAsync(Safari, "bytes=0-1");
+
+        Assert.Equal((206, PartSize), (first.StatusCode, first.ContentLength));
+        Assert.StartsWith($"bytes 0-{PartSize - 1}/", first.Headers.ContentRange.ToString());
+        Assert.Equal(2, probe.ContentLength);
+    }
+
     [Theory]
     [InlineData(Safari, "bytes=0-", 206)] // it takes the end of a part for the end of the video
     [InlineData(Chrome, null, 200)]

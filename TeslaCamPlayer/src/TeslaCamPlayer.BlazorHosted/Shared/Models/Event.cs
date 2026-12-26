@@ -1,4 +1,5 @@
-﻿using Newtonsoft.Json;
+﻿using System.Text.Json.Serialization;
+using Newtonsoft.Json;
 
 namespace TeslaCamPlayer.BlazorHosted.Shared.Models;
 
@@ -16,18 +17,18 @@ namespace TeslaCamPlayer.BlazorHosted.Shared.Models;
 /// </summary>
 public class Event
 {
-    [JsonProperty("timestamp")]
+    [JsonProperty("timestamp"), JsonPropertyName("timestamp")]
     public DateTime Timestamp;
-    [JsonProperty("city")]
+    [JsonProperty("city"), JsonPropertyName("city")]
     public string City;
-    [JsonProperty("street")]
+    [JsonProperty("street"), JsonPropertyName("street")]
     public string Street;
-    [JsonProperty("est_lat")]
+    [JsonProperty("est_lat"), JsonPropertyName("est_lat")]
     public string EstLat;
-    [JsonProperty("est_lon")]
+    [JsonProperty("est_lon"), JsonPropertyName("est_lon")]
     public string EstLon;
-    [JsonProperty("reason")]
+    [JsonProperty("reason"), JsonPropertyName("reason")]
     public string Reason;
-    [JsonProperty("camera")]
+    [JsonProperty("camera"), JsonPropertyName("camera")]
     public Cameras Camera;
 }

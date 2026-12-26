@@ -2,6 +2,10 @@ function getProperty(object, property) {
     return object[property];
 }
 
+function matchesMedia(query) {
+    return window.matchMedia(query).matches;
+}
+
 // Fullscreen ESC key handling for grid tiles
 let __escHandler = null;
 function registerEscHandler(dotNetRef) {
@@ -28,6 +32,33 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && document.activeElement === document.body) {
         [...document.querySelectorAll('.mud-dialog')].pop()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape' }));
     }
+});
+
+// The keyboard of a phone lies over the page and changes neither 100dvh nor position: fixed. Dialogs fill what it leaves, see _dialogs.scss.
+window.visualViewport?.addEventListener('resize', fitDialogs);
+window.visualViewport?.addEventListener('scroll', fitDialogs);
+function fitDialogs(event) {
+    const { offsetTop, height, scale } = window.visualViewport;
+    const root = document.documentElement;
+    const isCovered = scale === 1 && root.clientHeight - height > 100;
+    if (!isCovered && !root.style.getPropertyValue('--visible-height')) return;
+
+    root.style.setProperty('--visible-top', isCovered ? `${offsetTop}px` : '');
+    root.style.setProperty('--visible-height', isCovered ? `${height}px` : '');
+    if (isCovered && event.type === 'resize' && document.activeElement?.closest('.mud-dialog-content')) document.activeElement.scrollIntoView({ block: 'center' });
+}
+
+// An export opened in a new tab: when its player is closed, Safari on the iPhone loads this page again, without the open event.
+document.addEventListener('click', event => {
+    const link = event.target.closest?.('.watch-export');
+    if (!link || !HTMLVideoElement.prototype.webkitSetPresentationMode || !matchesMedia('(pointer: coarse)')) return; // only Safari has it
+    event.preventDefault();
+    const video = document.createElement('video');
+    video.src = link.href;
+    video.addEventListener('loadedmetadata', () => video.webkitEnterFullscreen());
+    for (const end of ['webkitendfullscreen', 'error']) video.addEventListener(end, () => video.remove());
+    document.body.append(video);
+    video.play();
 });
 
 function prefersReducedMotion() {
@@ -173,6 +204,23 @@ function getElementBoundingRect(element) {
     };
 }
 
+// iOS moves a range only with a finger that hits its small knob, and takes a swipe that starts near the edge of the
+// screen for "back". Here the timeline follows a finger that touches it anywhere.
+window.clipViewer.followTouch = function (timeline) {
+    const follow = event => {
+        event.preventDefault();
+        const slider = event.target;
+        if (slider.type !== "range") {
+            return; // an export marker
+        }
+        const { left, width } = timeline.getBoundingClientRect();
+        slider.value = slider.max * (event.targetTouches[0].clientX - left) / width;
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    timeline.addEventListener("touchstart", follow, { passive: false });
+    timeline.addEventListener("touchmove", follow, { passive: false });
+};
+
 // Helper to fetch video as ArrayBuffer for SEI parsing
 async function fetchVideoAsArrayBuffer(videoUrl) {
     const response = await fetch(videoUrl);
@@ -194,6 +242,8 @@ window.clipViewer.observeVideoFraming = function (gridEl) {
             if (!label || !video || !video.videoWidth || !video.videoHeight) {
                 continue;
             }
+            // The layout for a phone gives the tiles the shape of the video
+            gridEl.parentElement.style.setProperty("--video-ratio", (video.videoWidth / video.videoHeight).toFixed(4));
             const tw = tile.clientWidth;
             const th = tile.clientHeight;
             const scale = Math.min(tw / video.videoWidth, th / video.videoHeight);

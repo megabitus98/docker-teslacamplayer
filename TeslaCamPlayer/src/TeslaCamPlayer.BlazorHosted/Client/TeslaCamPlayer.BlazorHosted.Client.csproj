@@ -12,11 +12,15 @@
             Version="8.0.34" PrivateAssets="all" />
         <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="8.0.34" />
         <PackageReference Include="MudBlazor" Version="6.11.1" />
-        <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     </ItemGroup>
 
     <ItemGroup>
         <ProjectReference Include="..\Shared\TeslaCamPlayer.BlazorHosted.Shared.csproj" />
+    </ItemGroup>
+
+    <!-- Only the server reads JSON with it. The models that both use carry its attributes, which would bring in all of it, and the XML and database code behind it. -->
+    <ItemGroup>
+        <TrimmableAssembly Include="Newtonsoft.Json" />
     </ItemGroup>
 
     <ItemGroup>

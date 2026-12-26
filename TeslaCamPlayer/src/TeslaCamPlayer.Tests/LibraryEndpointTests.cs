@@ -159,7 +159,7 @@ public sealed class LibraryEndpointTests : IDisposable
     {
         var file = await AddEventAsync(_media, "Model 3+Y/SentryClips", "2026-06-20_14-20-00");
         await AddEventAsync(_media, "SavedClips", "2026-06-21_14-20-00");
-        await _repository.SaveReasonsAsync([(Path.GetDirectoryName(file), "sentry_aware_object_detection", (10.5, -20.25))]);
+        await _repository.SaveReasonsAsync([(Path.GetDirectoryName(file), new Event { Reason = "sentry_aware_object_detection", EstLat = "10.5", EstLon = "-20.25" })]);
 
         var locations = await _controller.EventLocations();
 

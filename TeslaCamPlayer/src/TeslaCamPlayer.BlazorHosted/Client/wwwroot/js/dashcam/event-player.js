@@ -1,5 +1,5 @@
 // Connects the sync engine to the page: event timeline, telemetry HUD, minimap and Blazor.
-import { SyncEngine, segmentAt, toClipSeconds, toStreamSeconds } from "./sync-engine.mjs?v=0.7.1";
+import { SyncEngine, segmentAt, toClipSeconds, toStreamSeconds } from "./sync-engine.mjs?v=1.0.0";
 import { fetchTelemetry, telemetryAt } from "./sei-parser-interop.js?v=0.7.0";
 
 // The first one shown is the reference clock. Telemetry belongs to the front camera.

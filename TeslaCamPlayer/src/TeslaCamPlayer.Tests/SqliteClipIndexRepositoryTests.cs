@@ -138,7 +138,7 @@ public sealed class SqliteClipIndexRepositoryTests : IDisposable
         await _repository.UpsertVideoFilesAsync([first, second, locked, File(null, ClipType.Recent, Day)]);
         Assert.Equal(directories, (await _repository.GetDirectoriesWithoutReasonAsync()).Order());
 
-        await _repository.SaveReasonsAsync([(directories[0], "sentry_aware_object_detection", (10.5, -20.25)), (directories[1], "", (0, 0))]);
+        await _repository.SaveReasonsAsync([(directories[0], new Event { Reason = "sentry_aware_object_detection" }), (directories[1], new Event())]);
 
         Assert.Empty(await _repository.GetDirectoriesWithoutReasonAsync());
         Assert.Equal(directories[0], Assert.Single(await _repository.GetDistinctEventFoldersPagedAsync(0, 10, kinds: [EventKind.SentryObjectDetection])).EventPath);
@@ -168,7 +168,7 @@ public sealed class SqliteClipIndexRepositoryTests : IDisposable
             var unread = await repository.GetEventLocationsAsync(kinds: [EventKind.DashcamHonk]);
             Assert.Equal((0, 1), (unread.Items.Length, unread.WithoutLocation));
 
-            await repository.SaveReasonsAsync([(directory, "user_interaction_honk", (10.5, -20.25))]);
+            await repository.SaveReasonsAsync([(directory, new Event { Reason = "user_interaction_honk", EstLat = "10.5", EstLon = "-20.25" })]);
 
             Assert.Empty(await repository.GetDirectoriesWithoutReasonAsync());
             var place = Assert.Single((await repository.GetEventLocationsAsync()).Items);

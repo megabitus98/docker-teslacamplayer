@@ -184,9 +184,9 @@ public partial class Index
         string error = null;
         try
         {
-            using var resp = await HttpClient.PostAsNewtonsoftJsonAsync("Api/StartExport", request);
+            using var resp = await HttpClient.PostJsonAsync("Api/StartExport", request);
             if (resp.IsSuccessStatusCode)
-                jobId = (await resp.ReadFromNewtonsoftJsonAsync<Dictionary<string, string>>())?.GetValueOrDefault("jobId");
+                jobId = (await resp.ReadJsonAsync<Dictionary<string, string>>())?.GetValueOrDefault("jobId");
             else
                 error = await resp.ReadErrorAsync();
         }

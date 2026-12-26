@@ -90,6 +90,7 @@ public partial class Index
             _lastRefreshProcessed = status.Processed;
         }
 
+        var wasRefreshing = _refreshStatus.IsRefreshing;
         _refreshStatus = status;
         _refreshUiRenderPending = true;
 
@@ -123,7 +124,8 @@ public partial class Index
             {
                 _refreshUiTimer.Enabled = false;
             }
-            await InvokeAsync(StateHasChanged);
+            if (wasRefreshing)
+                await InvokeAsync(StateHasChanged);
         }
     }
 

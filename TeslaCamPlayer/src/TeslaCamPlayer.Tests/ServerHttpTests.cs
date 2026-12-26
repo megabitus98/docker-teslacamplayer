@@ -116,6 +116,18 @@ public sealed class ServerHttpTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, prepared.StatusCode);
     }
 
+    [Theory]
+    [InlineData("", "application/octet-stream", "attachment")]
+    [InlineData("&watch=true", "video/mp4", null)]
+    public async Task AnExport_IsAFileToKeep_OrAVideoToWatch(string parameter, string contentType, string disposition)
+    {
+        using var response = await _http.GetAsync($"/Api/ExportFile?path={Uri.EscapeDataString(Path.Combine(_settings.ExportRootPath, OddName + ".mp4"))}{parameter}");
+
+        Assert.Equal(contentType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(disposition, response.Content.Headers.ContentDisposition?.DispositionType);
+        Assert.Contains("bytes", response.Headers.AcceptRanges); // Safari plays nothing without
+    }
+
     [Fact]
     public async Task APathOutOfTheFolder_IsRefused_HoweverItIsWritten()
     {

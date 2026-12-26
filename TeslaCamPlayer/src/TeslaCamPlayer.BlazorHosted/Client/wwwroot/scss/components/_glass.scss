@@ -8,10 +8,13 @@
         -webkit-backdrop-filter: blur(var(--tcp-glass-blur, 8px));
     }
 
-    .mud-drawer {
-        background-color: color-mix(in srgb, var(--mud-palette-drawer-background) 65%, transparent);
-        backdrop-filter: blur(var(--tcp-glass-blur, 8px));
-        -webkit-backdrop-filter: blur(var(--tcp-glass-blur, 8px));
+    // Below this width it lies over the darkened player, where a see-through one is hard to read
+    @media (min-width: 960px) {
+        .mud-drawer {
+            background-color: color-mix(in srgb, var(--mud-palette-drawer-background) 65%, transparent);
+            backdrop-filter: blur(var(--tcp-glass-blur, 8px));
+            -webkit-backdrop-filter: blur(var(--tcp-glass-blur, 8px));
+        }
     }
 
     // No blur: nothing is ever behind the controls, and an element with a backdrop-filter confines the overlay

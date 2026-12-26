@@ -9,7 +9,24 @@ $border-color-darken: darken($border-color, 20%);
 html,
 body {
     height: 100vh;
+    height: 100dvh; // without the bars of a phone's browser, which cover the timeline
     min-height: 500px;
+
+    @media #{$phone-sideways} {
+        min-height: 0;
+    }
+
+    @media (pointer: coarse) {
+        overscroll-behavior: none;
+        touch-action: manipulation; // two quick taps on a button do not zoom in
+    }
+}
+
+/* MudBlazor's dark background, until it has set its own: the bars of Safari take this colour too */
+@media (prefers-color-scheme: dark) {
+    html {
+        background: #32333d;
+    }
 }
 
 #app {
@@ -21,8 +38,32 @@ body {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    height: 100vh;
+    height: 100%;
     text-align: center;
+}
+
+/* On the page until the client runs */
+#app > .loading-screen {
+    gap: 16px;
+    font-family: Roboto, system-ui, sans-serif;
+
+    @media (prefers-color-scheme: dark) {
+        color: rgba(255, 255, 255, 0.7);
+    }
+
+    &::before {
+        content: "";
+        width: 40px;
+        height: 40px;
+        border: 4px solid rgba(119, 107, 231, 0.25);
+        border-top-color: #776be7;
+        border-radius: 50%;
+        animation: loading-turn 1s linear infinite; /* goes on while the client keeps the page busy */
+    }
+}
+
+@keyframes loading-turn {
+    to { transform: rotate(360deg); }
 }
 
 .mud-main-content {
@@ -37,6 +78,60 @@ body {
         overflow: hidden;
         transition: margin-left 0.3s ease;
     }
+}
+
+.mud-appbar {
+    container-type: inline-size;
+
+    .mud-button {
+        white-space: nowrap;
+    }
+}
+
+@container (max-width: 799px) {
+    .appbar-long {
+        display: none;
+    }
+}
+
+@media #{$phone-sideways} {
+    :root {
+        --mud-appbar-height: 48px !important;
+    }
+}
+
+@media #{$phone} {
+    .mud-appbar {
+        .mud-button {
+            min-height: 44px;
+        }
+
+        // Beside the menu button: there it moves nothing when the server has answered
+        .mud-toolbar > .mud-icon-button-edge-start {
+            order: -2;
+        }
+
+        .appbar-version {
+            order: -1;
+
+            .mud-typography {
+                min-width: 44px;
+                margin: 0;
+                padding: 14px 4px;
+                text-align: center;
+                font-size: 0.75rem;
+                line-height: 16px;
+            }
+
+            .mud-badge {
+                inset: auto auto calc(100% - 14px) calc(100% - 4px);
+            }
+        }
+    }
+}
+
+.calendar-toggle[aria-expanded="true"] {
+    display: none;
 }
 
 .events-list {
@@ -91,8 +186,11 @@ body {
         --event-background: var(--mud-palette-surface);
     }
 
-    &:hover {
-        background-color: var(--event-background) !important;
+    // Without a mouse it would mark the row under a scrolling finger like the open event
+    @media (hover: hover) {
+        &:hover {
+            background-color: var(--event-background) !important;
+        }
     }
 
     &--active {
@@ -133,12 +231,6 @@ body {
     z-index: 1304 !important;
 }
 
-/* There is no room beside the menu on a phone: MudBlazor would place the filter left of the screen. */
-@media (max-width: 599px) {
-    .event-filter.mud-popover-open {
-        left: 8px !important;
-    }
-}
 
 /* In a low window the filter would end below the screen, and the speed menu begin above it */
 @media (max-height: 629px) {
@@ -148,6 +240,113 @@ body {
         top: 0 !important;
         max-height: 100vh;
         overflow-y: auto;
+    }
+}
+
+@media (pointer: coarse), #{$phone} {
+    .mud-drawer .mud-toolbar {
+        gap: 8px;
+
+        .mud-icon-button {
+            padding: 12px;
+        }
+    }
+}
+
+@media #{$phone} {
+    .mud-drawer {
+        --mud-drawer-width: clamp(310px, 100vw - 56px, 360px); // leaves room for the tap that closes it
+
+        .mud-drawer-header {
+            display: none;
+        }
+
+        // Above the calendar that it opens
+        .mud-toolbar {
+            order: -1;
+            flex-shrink: 0;
+            height: 48px;
+            padding: 0 4px !important;
+        }
+
+        .calendar-toggle {
+            display: inline-flex;
+        }
+
+        .events-list {
+            flex: 1;
+            min-height: 0;
+            overscroll-behavior: contain;
+        }
+
+        .details {
+            min-width: 0;
+        }
+
+        // More lines than two would be cut off, and the icons with them
+        .event .location {
+            display: -webkit-box;
+            overflow: hidden;
+            overflow-wrap: anywhere;
+            /* autoprefixer: ignore next */
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+        }
+    }
+
+    .browser-date-picker {
+        --day-height: min(40px, (100dvh - 140px) / 6); // six weeks fit below the buttons, also sideways
+
+        .mud-picker-content {
+            align-items: center;
+            min-height: 0;
+        }
+
+        .mud-picker-calendar-transition {
+            min-height: calc(6 * var(--day-height));
+        }
+
+        .mud-day,
+        .mud-day-label {
+            width: 40px !important;
+        }
+
+        .mud-day {
+            height: var(--day-height) !important;
+            border-radius: 20px;
+        }
+    }
+}
+
+/* There is no room beside the drawer on a phone: below its buttons */
+@media #{$phone} {
+    .event-filter.mud-popover-open {
+        position: fixed;
+        top: 48px !important;
+        left: 8px !important;
+        max-height: calc(100dvh - 56px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+
+        .mud-treeview {
+            overflow: visible;
+        }
+
+        .mud-input-control,
+        .mud-checkbox {
+            width: 100%;
+            min-height: 44px;
+        }
+
+        .event-filter-arrow {
+            display: none;
+        }
+
+        @media #{$phone-sideways} {
+            .flex-column {
+                flex-direction: row !important;
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boundsOf, newestEvents, toFeatures } from "../wwwroot/js/event-map.mjs";
+import { boundsOf, createEventMap, newestEvents, toFeatures } from "../wwwroot/js/event-map.mjs";
 
 const event = (path, longitude, latitude, kind = 5) => ({ path, longitude, latitude, kind, date: "2026-12-24T10:00:00" });
 
@@ -33,4 +33,18 @@ test("the panel gets the newest events of a group", () => {
 
     assert.equal(rows.length, 500);
     assert.deepEqual(rows.slice(0, 3).map(e => e.path), ["/1", "/3", "/5"]);
+});
+
+// The background map gets 4 seconds to answer, and the buttons of the dialog are there from the start
+test("the buttons can be pressed before the map is there", async () => {
+    globalThis.matchMedia = () => ({ matches: false });
+    globalThis.maplibregl = {};
+    globalThis.fetch = url => url.startsWith("Api/") ? Promise.resolve(Response.json({ items: [event("/a", 5, 50)], withoutLocation: 0 })) : new Promise(() => {});
+    const map = createEventMap({}, {}, "");
+    await new Promise(resolve => setTimeout(resolve, 20)); // the locations are there now
+
+    for (const press of [map.showAll, map.clearMark, () => map.setQuery("&kinds=DashcamHonk")]) {
+        assert.doesNotThrow(press);
+    }
+    map.dispose();
 });

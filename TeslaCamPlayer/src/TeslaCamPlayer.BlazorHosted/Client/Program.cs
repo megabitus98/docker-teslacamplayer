@@ -1,8 +1,10 @@
 using System.Globalization;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
+using Microsoft.JSInterop;
 using MudBlazor.Services;
 using TeslaCamPlayer.BlazorHosted.Client;
+using TeslaCamPlayer.BlazorHosted.Client.Helpers;
 using TeslaCamPlayer.BlazorHosted.Client.Services;
 
 // The browser's language must not decide how a number looks in CSS ("left: 12,5%") or which year a date has
@@ -21,4 +23,6 @@ builder.Services.AddScoped(_ => new HttpClient
 builder.Services.AddMudServices();
 builder.Services.AddSingleton<StatusHubClient>();
 
-await builder.Build().RunAsync();
+var host = builder.Build();
+InteropJson.Apply(host.Services.GetRequiredService<IJSRuntime>());
+await host.RunAsync();

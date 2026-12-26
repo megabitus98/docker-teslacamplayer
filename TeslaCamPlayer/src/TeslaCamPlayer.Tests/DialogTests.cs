@@ -14,6 +14,7 @@ using MudBlazor;
 using MudBlazor.Services;
 using Newtonsoft.Json;
 using TeslaCamPlayer.BlazorHosted.Client.Components;
+using TeslaCamPlayer.BlazorHosted.Client.Helpers;
 using TeslaCamPlayer.BlazorHosted.Client.Models;
 using TeslaCamPlayer.BlazorHosted.Client.Pages;
 using TeslaCamPlayer.BlazorHosted.Client.Services;
@@ -66,6 +67,7 @@ public sealed class DialogTests : IAsyncLifetime
         });
 
         Assert.Equal("24", dialogs.Find("input").GetAttribute("value"));
+        Assert.Equal("numeric", dialogs.Find("input").GetAttribute("inputmode")); // digits on a phone, not letters
 
         await dialogs.Find("input").InputAsync("72");
         status.SetResult(new TeslaConnectionStatus { Connected = true });
@@ -123,6 +125,22 @@ public sealed class DialogTests : IAsyncLifetime
         dialogs.WaitForAssertion(() => Assert.Contains("drive.mp4", dialogs.Markup));
     }
 
+    // A phone hides the head of the table, and the first answer can take seconds there.
+    [Fact]
+    public async Task AnEmptyExportHistory_SaysSo_OnlyWhenTheServerHasAnswered()
+    {
+        var answer = new TaskCompletionSource<object>();
+        _answers["/Api/ListExports"] = () => answer.Task;
+        var dialogs = await ShowAsync<ExportHistoryDialog>();
+        var page = _context.Render<ExportHistory>();
+        await Task.Delay(1500); // the dialog waits a second for the status hub before it asks
+        Assert.DoesNotContain("No exports yet", dialogs.Markup + page.Markup);
+
+        answer.SetResult(Array.Empty<ExportItem>());
+        dialogs.WaitForAssertion(() => Assert.Contains("No exports yet", dialogs.Markup));
+        page.WaitForAssertion(() => Assert.Contains("No exports yet", page.Markup));
+    }
+
     [Fact]
     public async Task AnExportThatCannotBeDeleted_IsReported()
     {
@@ -160,6 +178,12 @@ public sealed class DialogTests : IAsyncLifetime
         await Task.Delay(2500);
         Assert.Equal(requests, _listRequests);
     }
+
+    [Theory]
+    [InlineData("/Api/ExportFile?path=drive.mp4", "/Api/ExportFile?path=drive.mp4&watch=true")]
+    [InlineData("/exports/drive.mp4", "/exports/drive.mp4?watch=true")] // the default folder is served as it is
+    public void WatchingAnExport_IsAnotherLinkThanItsDownload(string url, string expected)
+        => Assert.Equal(expected, ExportLinks.Watch(url));
 
     // The boxes are drawn anew with every opening of the filter.
     [Fact]

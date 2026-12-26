@@ -6,8 +6,11 @@
 @implements IDisposable
 
 <div class="pa-4" style="width:100%; height:100%; box-sizing:border-box;">
-    <MudText Typo="Typo.h5" Class="mb-2">Export History</MudText>
-    <MudTable Items="_items" Dense="true" Hover="true">
+    <div class="d-flex align-center mb-2">
+        <MudIconButton Icon="@Icons.Material.Filled.ArrowBack" Class="d-lg-none ml-n3" aria-label="Back to the player" Href="/" />
+        <MudText Typo="Typo.h5">Export History</MudText>
+    </div>
+    <MudTable Class="export-table" Items="_items" Dense="true" Hover="true">
         <HeaderContent>
             <MudTh>File</MudTh>
             <MudTh>Location</MudTh>
@@ -19,7 +22,7 @@
         </HeaderContent>
         <RowTemplate>
             <MudTd DataLabel="File">@context.FileName</MudTd>
-            <MudTd DataLabel="Location">@(!string.IsNullOrWhiteSpace(context.Location) ? context.Location : "-")</MudTd>
+            <MudTd DataLabel="Location" Class="@(string.IsNullOrWhiteSpace(context.Location) ? "no-location" : null)">@(!string.IsNullOrWhiteSpace(context.Location) ? context.Location : "-")</MudTd>
             <MudTd DataLabel="Created">@context.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss")</MudTd>
             <MudTd DataLabel="Size">@FormatSize(context.SizeBytes)</MudTd>
             <MudTd DataLabel="Status">@context.Status?.State.ToString()</MudTd>
@@ -33,6 +36,7 @@
                 <div class="d-flex gap-2">
                     @if (context.Status?.State == ExportState.Completed && !string.IsNullOrWhiteSpace(context.Url))
                     {
+                        <MudButton Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Class="watch-export" Href="@ExportLinks.Watch(context.Url)" Target="_blank">Watch</MudButton>
                         <MudButton Size="Size.Small" Color="Color.Success" Variant="Variant.Outlined" Href="@context.Url" Target="_blank">Download</MudButton>
                     }
                     @if (!string.IsNullOrWhiteSpace(context.EventPath))
@@ -59,6 +63,10 @@
             </MudTd>
         </RowTemplate>
     </MudTable>
+    @if (_isLoaded && _items.Count == 0)
+    {
+        <MudText Class="d-lg-none">No exports yet.</MudText>
+    }
 </div>
 
 @code {
@@ -66,6 +74,7 @@
     private readonly PeriodicTimer _timer = new(TimeSpan.FromSeconds(1));
     private readonly HashSet<string> _canceling = new();
     private readonly HashSet<string> _deleting = new();
+    private bool _isLoaded;
 
     protected override async Task OnInitializedAsync()
     {
@@ -83,8 +92,9 @@
     {
         try
         {
-            var data = await Http.GetFromNewtonsoftJsonAsync<List<ExportItem>>("Api/ListExports");
+            var data = await Http.GetJsonAsync<List<ExportItem>>("Api/ListExports");
             _items = data ?? new List<ExportItem>();
+            _isLoaded = true;
 
             // Clean up tracking sets
             _canceling.RemoveWhere(id => _items.All(x => x.JobId != id || (x.Status?.State != ExportState.Running && x.Status?.State != ExportState.Pending)));

@@ -1,7 +1,7 @@
 ﻿@namespace TeslaCamPlayer.BlazorHosted.Client.Components
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
 
-<div class="viewer">
+<div class="viewer cameras-@VisibleTileCount()" style="@ViewerStyle()">
     <div class="video-container">
         <!--
             Responsive auto-fit grid of camera tiles.
@@ -10,7 +10,7 @@
         <div class="video-grid @(IsFullscreen ? "fullscreen-active" : null) @(IsGridLocked ? "grid-locked" : null)" style="@GridStyle()" @ref="_gridElement">
             @foreach (var tile in _tiles)
             {
-                <div class="grid-tile @GetTileCss(tile.Tile) @(IsTileVisible(tile.Tile) ? null : "is-hidden")"
+                <div class="grid-tile @GetTileCss(tile.Tile) @(IsTileVisible(tile.Tile) ? null : "is-hidden") @PhoneCss(tile.Tile)"
                      data-camera="@tile.DataCamera" data-visible="@(IsTileVisible(tile.Tile).ToString().ToLower())"
                      role="button" tabindex="0" aria-label="View @tile.Label fullscreen"
                      @ref="tile.ElementRef"
@@ -49,39 +49,38 @@
         <SeiHud @ref="_seiHudRef"
                 SpeedUnit="@SpeedUnit"
                 IsVisible="@_showSeiHud"
-                InstanceChanged="@ConnectHudAsync"
+                InstanceChanged="@(WithoutRender.Handle(ConnectHudAsync))"
                 IsVisibleChanged="@OnSeiHudVisibilityChanged" />
         <SeiMinimap @ref="_seiMinimapRef"
                     Clip="@_clip"
                     IsFullscreen="@IsFullscreen"
                     IsVisible="@_showMinimap"
-                    InstanceChanged="@ConnectMinimapAsync" />
+                    InstanceChanged="@(WithoutRender.Handle(ConnectMinimapAsync))" />
     </div>
     <div class="controls">
         @if (IsExportMode)
         {
-            <MudAlert Severity="Severity.Info" Dense="true" Class="mb-2">Export Mode Active — drag the markers to select a range, then "Add interval" to keep several in one export</MudAlert>
+            <MudAlert Severity="Severity.Info" Dense="true" Class="mb-2 export-hint"><span class="long">Export Mode Active — drag the markers to select a range, then "Add interval" to keep several in one export</span><span class="short">Drag the markers to select a part. "Add interval" keeps several.</span></MudAlert>
         }
         <div class="play-pause">
-            <MudIconButton Icon="@Icons.Material.Filled.SkipPrevious" Size="Size.Large" OnClick="@PreviousButtonClicked" />
-            <MudIconButton Icon="@Icons.Material.Filled.Replay10" Size="Size.Medium" OnClick="@SkipBackwardTenSeconds" />
-            <MudIconButton Icon="@(_isPlaying ? Icons.Material.Filled.PauseCircleOutline : Icons.Material.Filled.PlayCircleOutline)" Size="Size.Large" OnClick="@PlayPauseClicked" />
-            <MudIconButton Icon="@Icons.Material.Filled.Forward10" Size="Size.Medium" OnClick="@SkipForwardTenSeconds" />
-            <MudIconButton Icon="@Icons.Material.Filled.SkipNext" Size="Size.Large" OnClick="@NextButtonClicked" />
+            <MudIconButton Icon="@Icons.Material.Filled.SkipPrevious" Size="Size.Large" aria-label="Previous event" OnClick="@PreviousButtonClicked" />
+            <MudIconButton Icon="@Icons.Material.Filled.Replay10" Size="Size.Medium" aria-label="Back 10 seconds" OnClick="@SkipBackwardTenSeconds" />
+            <MudIconButton Icon="@(_isPlaying ? Icons.Material.Filled.PauseCircleOutline : Icons.Material.Filled.PlayCircleOutline)" Size="Size.Large" Class="play-button" aria-label="@(_isPlaying ? "Pause" : "Play")" OnClick="@PlayPauseClicked" />
+            <MudIconButton Icon="@Icons.Material.Filled.Forward10" Size="Size.Medium" aria-label="Forward 10 seconds" OnClick="@SkipForwardTenSeconds" />
+            <MudIconButton Icon="@Icons.Material.Filled.SkipNext" Size="Size.Large" aria-label="Next event" OnClick="@NextButtonClicked" />
             <MudTooltip Text="Jump to event marker">
-                <MudIconButton Icon="@Icons.Material.Filled.RadioButtonChecked" Size="Size.Medium" OnClick="@JumpToEventMarker" />
+                <MudIconButton Icon="@Icons.Material.Filled.RadioButtonChecked" Size="Size.Medium" aria-label="Jump to event marker" OnClick="@JumpToEventMarker" />
             </MudTooltip>
             <MudTooltip Text="@(IsGridLocked ? "Grid locked — tiles stay fixed" : "Grid scaling — layout adapts to visible cameras")"
-                        Class="grid-toggle-wrapper">
+                        RootClass="grid-mode">
                 <MudIconButton Icon="@(IsGridLocked ? Icons.Material.Filled.GridOn : Icons.Material.Filled.GridView)"
                                Size="Size.Medium"
                                Variant="Variant.Outlined"
                                Color="@(IsGridLocked ? Color.Primary : Color.Default)"
                                aria-label="@(IsGridLocked ? "Grid locked" : "Grid scaling")"
-                               OnClick="@ToggleGridMode"
-                               Class="grid-mode-toggle" />
+                               OnClick="@ToggleGridMode" />
             </MudTooltip>
-            <MudTooltip Text="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide telemetry HUD" : "Show telemetry HUD"))">
+            <MudTooltip RootClass="overlay-toggle" Text="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide telemetry HUD" : "Show telemetry HUD"))">
                 <MudIconButton Icon="@Icons.Material.Filled.Sensors"
                                Size="Size.Medium"
                                Variant="Variant.Outlined"
@@ -90,7 +89,7 @@
                                aria-label="@(!_seiMetadataAvailable ? "Telemetry HUD unavailable (no SEI metadata for this clip)" : (_showSeiHud ? "Hide HUD" : "Show HUD"))"
                                OnClick="@ToggleSeiHud" />
             </MudTooltip>
-            <MudTooltip Text="@(_showMinimap ? "Hide minimap" : "Show minimap")">
+            <MudTooltip RootClass="overlay-toggle" Text="@(_showMinimap ? "Hide minimap" : "Show minimap")">
                 <MudIconButton Icon="@Icons.Material.Filled.Map"
                                Size="Size.Medium"
                                Variant="Variant.Outlined"
@@ -103,7 +102,9 @@
                       Color="Color.Secondary"
                       Overlap="true"
                       Class="playback-speed-badge">
-                <MudMenu @ref="_speedMenu" Icon="@Icons.Material.Filled.Speed" PopoverClass="speed-menu" Size="Size.Medium" AnchorOrigin="Origin.TopCenter" TransformOrigin="Origin.BottomCenter">
+                <MudMenu @ref="_speedMenu" PopoverClass="speed-menu" AnchorOrigin="Origin.TopCenter" TransformOrigin="Origin.BottomCenter">
+                    <ActivatorContent><MudIconButton Icon="@Icons.Material.Filled.Speed" Size="Size.Medium" aria-label="Playback speed" /></ActivatorContent>
+                    <ChildContent>
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.25))">0.25x</MudMenuItem>
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.5))">0.5x</MudMenuItem>
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.75))">0.75x</MudMenuItem>
@@ -114,6 +115,7 @@
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(2.0))">2.0x</MudMenuItem>
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(3.0))">3.0x</MudMenuItem>
                     <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(4.0))">4.0x</MudMenuItem>
+                    </ChildContent>
                 </MudMenu>
             </MudBadge>
         </div>
@@ -121,18 +123,18 @@
         {
             <div class="timeline-info-bar d-flex flex-wrap align-center justify-space-between mb-1" style="gap:16px; width: 100%; max-width: 1100px;">
                 <div class="d-flex flex-wrap align-center" style="gap:16px;">
-                    <MudText Typo="Typo.caption" Class="timeline-label">
+                    <MudText Typo="Typo.caption" Class="timeline-label playhead">
                         <strong>Current:</strong> @GetCurrentScrubTime()
                     </MudText>
                     <MudText Typo="Typo.caption" Class="timeline-label export-start">
-                        <strong>Export Start:</strong> @ExportStartDisplay()
+                        <strong><span class="long">Export </span>Start:</strong> @ExportStartDisplay()
                     </MudText>
                     <MudText Typo="Typo.caption" Class="timeline-label export-end">
-                        <strong>Export End:</strong> @ExportEndDisplay()
+                        <strong><span class="long">Export </span>End:</strong> @ExportEndDisplay()
                     </MudText>
                 </div>
                 <div class="d-flex align-center" style="gap:12px;">
-                    <MudText Typo="Typo.caption" Class="timeline-label">
+                    <MudText Typo="Typo.caption" Class="timeline-label export-duration">
                         <strong>Duration:</strong> @ExportDurationDisplay()
                     </MudText>
                     <MudButton Size="Size.Small"
@@ -164,49 +166,52 @@
         }
         <div class="seeker-slider-container @(IsExportMode ? "export-mode" : "")">
             <div class="current-time-container">@(_clip?.StartDate.ToString(TimeFormats.TimePattern(TimeFormat)))</div>
-            <div class="slider-container"
-                 @ref="_sliderContainerRef"
-                 @onpointermove="@(_draggingMarker == DragMarker.None ? default : EventCallback.Factory.Create<PointerEventArgs>(this, OnSliderContainerPointerMove))"
-                 @onpointerup="@OnSliderContainerPointerUp"
-                 @onpointercancel="@OnSliderContainerPointerUp">
-                @if (IsExportMode)
-                {
-                    @for (var i = 0; i < _exportIntervals.Count; i++)
+            <RenderPart @ref="_timelinePart">
+                <div class="slider-container"
+                     @ref="_sliderContainerRef"
+                     @onpointermove="@(_draggingMarker == DragMarker.None ? default : EventCallback.Factory.Create<PointerEventArgs>(this, OnSliderContainerPointerMove))"
+                     @onpointerup="@OnSliderContainerPointerUp"
+                     @onpointercancel="@OnSliderContainerPointerUp">
+                    @if (IsExportMode)
                     {
-                        <div class="export-range-highlight committed" style="@BandStyle(_exportIntervals[i].Start, _exportIntervals[i].End)"></div>
+                        @for (var i = 0; i < _exportIntervals.Count; i++)
+                        {
+                            <div class="export-range-highlight committed" style="@BandStyle(_exportIntervals[i].Start, _exportIntervals[i].End)"></div>
+                        }
+                        <div class="export-range-highlight" style="@ExportRangeHighlightStyle()"></div>
+                        <div class="export-range-marker export-start-marker"
+                             style="@ExportStartMarkerStyle()"
+                             title="Drag to adjust export start time"
+                             @onpointerdown="@OnExportStartMarkerPointerDown"
+                             @onpointerdown:stopPropagation="true">
+                            <div class="marker-handle"></div>
+                        </div>
+                        <div class="export-range-marker export-end-marker"
+                             style="@ExportEndMarkerStyle()"
+                             title="Drag to adjust export end time"
+                             @onpointerdown="@OnExportEndMarkerPointerDown"
+                             @onpointerdown:stopPropagation="true">
+                            <div class="marker-handle"></div>
+                        </div>
                     }
-                    <div class="export-range-highlight" style="@ExportRangeHighlightStyle()"></div>
-                    <div class="export-range-marker export-start-marker"
-                         style="@ExportStartMarkerStyle()"
-                         title="Drag to adjust export start time"
-                         @onpointerdown="@OnExportStartMarkerPointerDown"
-                         @onpointerdown:stopPropagation="true">
-                        <div class="marker-handle"></div>
-                    </div>
-                    <div class="export-range-marker export-end-marker"
-                         style="@ExportEndMarkerStyle()"
-                         title="Drag to adjust export end time"
-                         @onpointerdown="@OnExportEndMarkerPointerDown"
-                         @onpointerdown:stopPropagation="true">
-                        <div class="marker-handle"></div>
-                    </div>
-                }
-                <MudSlider T="double"
-                           Max="@_timelineMaxSeconds"
-                           Step="0.01"
-                           Size="Size.Medium"
-                           Value="@_timelineValue"
-                           ValueChanged="@(WithoutRender.Handle<double>(TimelineSliderChanged))"
-                           Variant="Variant.Filled"
-                           @onpointerdown="@TimelineSliderPointerDown"
-                           @onpointerup="@TimelineSliderPointerUp"
-                           @onpointercancel="@TimelineSliderPointerUp" />
-                <div class="event-marker" style="@EventMarkerStyle()"></div>
-                @foreach (var segment in _clip?.Segments ?? Array.Empty<ClipVideoSegment>())
-                {
-                    <div class="segment-marker" style="@SegmentStartMarkerStyle(segment)"></div>
-                }
-            </div>
+                    <MudSlider T="double" aria-label="Timeline"
+                               Max="@_timelineMaxSeconds"
+                               Step="0.01"
+                               Size="Size.Medium"
+                               Value="@_timelineValue"
+                               ValueChanged="@(WithoutRender.Handle<double>(TimelineSliderChanged))"
+                               Variant="Variant.Filled"
+                               @onpointerdown="@TimelineSliderPointerDown"
+                               @onpointerup="@TimelineSliderPointerUp"
+                               @onpointercancel="@TimelineSliderPointerUp" />
+                    <div class="event-marker" style="@EventMarkerStyle()"></div>
+                    @foreach (var segment in _clip?.Segments ?? Array.Empty<ClipVideoSegment>())
+                    {
+                        <div class="segment-marker" style="@SegmentStartMarkerStyle(segment)"></div>
+                    }
+                </div>
+                <div class="playhead-time">@GetCurrentScrubTime()</div>
+            </RenderPart>
             <div class="time-container">
                 @_clip?.EndDate.ToString(TimeFormats.TimePattern(TimeFormat))
             </div>

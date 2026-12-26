@@ -1,0 +1,350 @@
+@import "phone";
+
+$narrow: "(max-width: 1199px)";
+/* The map brings its own layout */
+$dialog: ".mud-dialog:not(.mud-dialog-fullscreen)";
+
+.export-options {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.watch-export {
+    display: none !important;
+}
+
+/* A tap on a button opens its tooltip as well, which then stays: only the values of a setting are worth one */
+@media (hover: none) {
+    .mud-tooltip:not(.setting__values) {
+        display: none !important; // over MudBlazor's d-flex
+    }
+
+    .mud-tooltip.setting__values {
+        max-width: calc(100vw - 110px);
+        overflow-wrap: anywhere;
+    }
+}
+
+@media #{$narrow} {
+    /* Only the content scrolls: the title, the button that closes and the actions stay. The two elements between the dialog and its content keep the focus in the dialog. */
+    #{$dialog} {
+        overflow: hidden;
+
+        > .outline-none,
+        > .outline-none > :not(.fixed) {
+            display: flex;
+            flex-direction: column;
+            flex: 1 1 auto;
+            min-height: 0;
+        }
+
+        .mud-dialog-content {
+            overflow-y: auto;
+            overscroll-behavior: contain;
+        }
+
+        /* "Save" is always in reach, so its answer has to be in sight wherever the user is */
+        .mud-alert-text-error {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background-color: color-mix(in srgb, var(--mud-palette-error) 15%, var(--mud-palette-surface));
+        }
+
+        .mud-dialog-title .mud-button-close {
+            width: 44px;
+            height: 44px;
+        }
+
+        .mud-dialog-actions .mud-button {
+            min-height: 44px;
+        }
+
+        .mud-input-slot.mud-input-root-text {
+            padding-block: 12px 13px;
+        }
+
+        .mud-checkbox,
+        .mud-switch {
+            min-height: 44px;
+        }
+    }
+
+    #mud-snackbar-container .mud-icon-button {
+        width: 44px;
+        height: 44px;
+    }
+
+    .watch-export {
+        display: inline-flex !important;
+    }
+
+    /* Too narrow for seven columns: every export is a card */
+    .export-table {
+        .mud-table-container {
+            overflow: visible;
+        }
+
+        .mud-table-head {
+            display: none;
+        }
+
+        .mud-table-root,
+        .mud-table-body {
+            display: block;
+            border: 0;
+        }
+
+        .mud-table-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px 16px;
+            padding: 14px 16px;
+            border-bottom: 1px solid var(--mud-palette-table-lines);
+        }
+
+        .mud-table-row .mud-table-cell {
+            display: block;
+            padding: 0 !important;
+            border: 0 !important;
+
+            &::before {
+                content: none;
+            }
+        }
+
+        [data-label="Location"],
+        [data-label="File"],
+        [data-label="Progress"],
+        [data-label="Action"] {
+            width: 100%;
+            overflow-wrap: anywhere;
+        }
+
+        [data-label="Location"] {
+            order: -1;
+            font-size: 1rem;
+            font-weight: 500;
+        }
+
+        .no-location,
+        [data-label="Progress"]:not(:has(*)) {
+            display: none !important;
+        }
+
+        [data-label="Created"]::after {
+            content: " UTC";
+        }
+
+        [data-label="File"] {
+            order: 1;
+            font-size: 0.75rem;
+            color: var(--mud-palette-text-secondary) !important;
+        }
+
+        [data-label="Action"] {
+            order: 2;
+
+            > div {
+                flex-wrap: wrap;
+                gap: 8px;
+                margin-top: 6px;
+            }
+
+            .mud-button {
+                min-height: 44px;
+                padding: 0 14px;
+            }
+
+            /* Away from the others: there is no question before it */
+            .mud-button-outlined-error {
+                margin-left: auto;
+            }
+        }
+    }
+
+    /* The field over the full width, the two buttons beside its help text */
+    .setting {
+        position: relative;
+
+        .mud-input-helper-text,
+        .mud-typography-caption {
+            padding-right: 48px;
+        }
+
+        &:has(button:not(:disabled)) {
+            .mud-input-helper-text,
+            .mud-typography-caption {
+                padding-right: 96px;
+            }
+
+            .setting__source {
+                right: 32px;
+            }
+        }
+
+        .setting__reset:has(:disabled) {
+            display: none;
+        }
+
+        .setting__source,
+        .setting__reset {
+            position: absolute;
+            top: 57px;
+            right: -12px;
+            display: grid;
+            place-items: center;
+            width: 44px;
+            height: 44px;
+            cursor: pointer; /* without it an iPhone does not take it for something to tap on */
+        }
+
+        .setting__reset .mud-button-root {
+            width: 44px;
+            height: 44px;
+        }
+
+        &:has(.mud-switch) > .mud-tooltip-root {
+            top: 0;
+        }
+    }
+}
+
+@media #{$phone} {
+    /* From below and as high as the content needs, up to the whole screen. The keyboard makes the visible part smaller, see site.js. */
+    .mud-dialog-container:has(> #{$dialog}) {
+        top: var(--visible-top, 0);
+        height: var(--visible-height, 100dvh);
+        align-items: flex-end;
+        container-type: size;
+
+        /* Also behind the keyboard, which is partly transparent */
+        > .mud-overlay {
+            inset-block: -100dvh;
+        }
+    }
+
+    /* Sideways the keyboard leaves an iPhone 100 px: they are for the field */
+    @container (max-height: 199px) {
+        #{$dialog} .mud-dialog-title,
+        #{$dialog} .mud-dialog-actions {
+            display: none;
+        }
+    }
+
+    #{$dialog} {
+        width: 100%;
+        max-width: none;
+        max-height: 100%;
+        padding: 0 !important;
+        border-radius: 14px 14px 0 0;
+
+        &.dialog-full {
+            height: 100%;
+            border-radius: 0;
+        }
+
+        .mud-dialog-title {
+            padding: 14px 60px 10px 16px;
+            line-height: 28px;
+
+            .mud-button-close {
+                top: 4px;
+                right: 4px;
+            }
+        }
+
+        .mud-dialog-content {
+            padding: 4px 16px 12px;
+        }
+
+        .mud-dialog-actions {
+            border-top: 1px solid var(--mud-palette-divider);
+
+            .mud-button,
+            > div {
+                flex: 1 1 0;
+            }
+
+            /* Of a message box, whose buttons have their own */
+            .outline-none > :not(.fixed) {
+                display: flex;
+                gap: 8px;
+            }
+        }
+    }
+
+    .export-options {
+        gap: 0;
+
+        .mud-select {
+            margin-bottom: 8px;
+        }
+
+        .mud-checkbox .mud-typography {
+            line-height: 1.25;
+        }
+    }
+
+    .dialog-full .export-table {
+        margin: 0 -16px;
+        box-shadow: none;
+    }
+
+    .export-table [data-label="Action"] > div {
+        flex-wrap: nowrap;
+    }
+
+    #mud-snackbar-container {
+        inset: calc(var(--mud-appbar-height) + 8px) 8px auto;
+        transform: none;
+
+        .mud-snackbar {
+            min-width: 0;
+            max-width: none;
+            margin: 0 0 8px;
+        }
+    }
+}
+
+@media (max-width: 599px) {
+    .export-table [data-label="Action"] > div {
+        display: grid !important;
+        grid-template-columns: 1fr 1fr;
+
+        .mud-button {
+            margin: 0;
+        }
+    }
+}
+
+@media #{$phone-sideways} {
+    #{$dialog} {
+        .mud-dialog-title {
+            padding-block: 8px 4px;
+
+            .mud-button-close {
+                top: 0;
+            }
+        }
+
+        .mud-dialog-actions {
+            padding-block: 4px;
+        }
+    }
+
+    .export-options {
+        display: grid;
+        grid-template-columns: repeat(6, 1fr);
+        column-gap: 16px;
+
+        > * {
+            grid-column: span 3;
+        }
+
+        > .mud-select {
+            grid-column: span 2;
+        }
+    }
+}

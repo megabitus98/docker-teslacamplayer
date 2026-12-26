@@ -48,6 +48,9 @@ public partial class ClipsService : IClipsService
     // Until the start got to them (or its refresh failed), nobody knows whether places are missing
     private volatile bool _isStarting = true;
 
+    // A refresh during the pass at the start would read the same files once more, and leave no reads for the list
+    private readonly SemaphoreSlim _eventReadPass = new(1);
+
     private enum RefreshMode { Incremental, Full }
 
     public ClipsService(
@@ -161,9 +164,19 @@ public partial class ClipsService : IClipsService
     public async Task CompleteIndexAsync()
     {
         if (!await _clipIndexRepository.IsCompleteAsync() || !(await _clipIndexRepository.GetMaxStartTicksAsync()).HasValue)
+        {
             await StartRefreshAsync();
-        else
+            return;
+        }
+
+        try
+        {
             await StoreEventReasonsAsync();
+        }
+        finally
+        {
+            _isStarting = false;
+        }
     }
 
     private async Task RefreshUntilUpToDateAsync(bool isEmpty)
@@ -376,24 +389,27 @@ public partial class ClipsService : IClipsService
         }
         finally
         {
-            _isStarting = false;
+            // Not after the first of the two: it lists only the newest events, and the others are still to come
+            if (mode == RefreshMode.Full)
+                _isStarting = false;
             _library.Invalidate();
             _refreshProgressService.Complete();
         }
     }
 
-    // The filter needs the reason of every event, and the map its place. Reading thousands of small files takes a while on
+    // The filter needs the reason of every event, and the map its place and time. Reading thousands of small files takes a while on
     // a hard disk, so it is done once per event. Without that file (still being copied?) the event is asked for again next time.
     private async Task StoreEventReasonsAsync()
     {
         Interlocked.Increment(ref _eventReads);
+        await _eventReadPass.WaitAsync();
         try
         {
             await StoreEventReasonsAsync(await _clipIndexRepository.GetDirectoriesWithoutReasonAsync());
         }
         finally
         {
-            _isStarting = false;
+            _eventReadPass.Release();
             Interlocked.Decrement(ref _eventReads);
         }
     }
@@ -406,7 +422,6 @@ public partial class ClipsService : IClipsService
             var reasons = await Task.WhenAll(directories.Chunk(125).Select(part => ReadFromMediaAsync(() => part
                 .Select(directory => (directory, eventInfo: TryReadEvent(Path.Combine(directory, "event.json"))))
                 .Where(read => read.eventInfo != null)
-                .Select(read => (read.directory, read.eventInfo.Reason ?? "", read.eventInfo.GetLocation()))
                 .ToList())));
             await _clipIndexRepository.SaveReasonsAsync(reasons.SelectMany(part => part).ToList());
         }

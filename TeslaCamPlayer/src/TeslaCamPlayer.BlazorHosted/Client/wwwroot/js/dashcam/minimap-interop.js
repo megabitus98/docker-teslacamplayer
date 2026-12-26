@@ -46,6 +46,25 @@ const TILES_WAIT_MS = 10_000;
 const VISIBLE_DEGREES = 1e-6; // about a tenth of a pixel, for the position ...
 const VISIBLE_TURN = 0.05; // ... and at the edge of the disc, for the heading
 
+/** The theme and the routes are fetched here: without a JIT compiler, passing a route through .NET stops the page for a second or more. */
+export async function createMinimap(container) {
+    let theme = null;
+    try {
+        theme = await fetchJson("Api/MinimapTheme");
+    } catch (error) {
+        console.warn(`Minimap theme load failed; using renderer defaults: ${error.message}`);
+    }
+    return initializeMinimap(container, theme);
+}
+
+async function fetchJson(url, options) {
+    const response = await fetch(url, options);
+    if (!response.ok) {
+        throw new Error(`the server answered ${response.status}`);
+    }
+    return await response.json();
+}
+
 export function initializeMinimap(container, options) {
     if (!container) {
         throw new Error("A minimap container is required.");
@@ -63,6 +82,7 @@ export function initializeMinimap(container, options) {
     let gpsReadinessTimer = 0;
     let animationFrame = 0;
     let routeOwner = null; // the event that the route belongs to
+    let routeRequest = null;
     let routePoints = [];
     let routeSegments = [];
     let routeIndex = buildRouteIndex([]);
@@ -241,6 +261,7 @@ export function initializeMinimap(container, options) {
             : "";
         dom.fallbackPrimary.textContent = fallbackLocation || "Location";
         dom.fallbackSecondary.textContent = coordinates || reason;
+        dom.root.classList.toggle("is-unknown", !fallbackLocation && !coordinates); // not worth its place on a phone
     }
 
     /** The player opens an event. Its route can take seconds: until then nothing may show the last place. */
@@ -249,6 +270,29 @@ export function initializeMinimap(container, options) {
         if (path !== routeOwner) { // it is not the same event again, and the route was not faster than the player
             setRoute({}, path);
             clearTimeout(gpsReadinessTimer); // nobody knows yet whether it has GPS
+        }
+    }
+
+    /**
+     * Reading a route can take seconds. It must not hold a connection, or the server's disk, for an event that is
+     * not shown any more.
+     */
+    async function loadRoute(path, fallbackLocation) {
+        routeRequest?.abort();
+        const { signal } = routeRequest = new AbortController();
+        let route = {};
+        if (path) {
+            try {
+                route = await fetchJson(`Api/MinimapRoute?clipDirectoryPath=${encodeURIComponent(path)}`, { signal });
+            } catch (error) {
+                if (!signal.aborted) {
+                    console.warn(`Minimap route load failed: ${error.message}`);
+                }
+                route = { fallbackLocation };
+            }
+        }
+        if (!signal.aborted) {
+            setRoute(route, path);
         }
     }
 
@@ -593,6 +637,7 @@ export function initializeMinimap(container, options) {
 
     function dispose() {
         disposed = true;
+        routeRequest?.abort();
         clearTimeout(readinessTimer);
         clearTimeout(gpsReadinessTimer);
         cancelAnimationFrame(animationFrame);
@@ -604,6 +649,7 @@ export function initializeMinimap(container, options) {
 
     return {
         openEvent,
+        loadRoute,
         setRoute,
         updateTelemetry,
         clearTelemetry,

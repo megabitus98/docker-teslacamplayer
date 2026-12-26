@@ -110,10 +110,11 @@
         try
         {
             _reference = DotNetObjectReference.Create(this);
-            _module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/event-map.mjs?v=0.8.0");
-            _map = await _module.InvokeAsync<IJSObjectReference>("createEventMap", _container, _reference, Query);
+            _module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/event-map.mjs?v=1.0.0");
+            if (!_isDisposed) // or else the reference is gone, and passing it on would fail
+                _map = await _module.InvokeAsync<IJSObjectReference>("createEventMap", _container, _reference, Query);
             if (_isDisposed)
-                await _map.InvokeVoidAsync("dispose");
+                await DisposeAsync(); // of what was not there yet when the dialog was closed
         }
         catch (JSException ex)
         {
@@ -160,7 +161,12 @@
         _isDisposed = true;
         try
         {
-            await CallMapAsync("dispose");
+            if (_map != null)
+            {
+                await _map.InvokeVoidAsync("dispose");
+                await _map.DisposeAsync(); // or the browser keeps the map with all its events
+            }
+
             if (_module != null)
                 await _module.DisposeAsync();
         }

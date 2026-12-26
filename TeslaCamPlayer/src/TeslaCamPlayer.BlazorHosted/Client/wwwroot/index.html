@@ -6,6 +6,9 @@
             name="viewport"
             content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
         />
+        <!-- The colour of the top bar -->
+        <meta name="theme-color" content="#2b2b34" media="(prefers-color-scheme: dark)" />
+        <meta name="theme-color" content="#9389ec" />
         <title>TeslaCamPlayer</title>
         <base href="/" />
         <!-- media="print" until it is loaded: a slow or blocked internet connection must not delay the page -->
@@ -17,12 +20,15 @@
         />
         <link href="_content/MudBlazor/MudBlazor.min.css" rel="stylesheet" />
         <link href="lib/maplibre-gl/maplibre-gl.css" rel="stylesheet" />
-        <link href="css/app.css?v=0.8.0" rel="stylesheet" />
+        <link href="css/app.css?v=1.0.0" rel="stylesheet" />
         <link rel="icon" type="image/png" href="favicon.png" />
+        <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     </head>
 
     <body>
-        <div id="app"></div>
+        <div id="app">
+            <div class="loading-screen" role="status">Loading TeslaCamPlayer…</div>
+        </div>
 
         <div id="blazor-error-ui">
             An unhandled error has occurred.
@@ -31,7 +37,7 @@
         </div>
         <!-- ?v= busts browser caches on upgrade; bump alongside releases that touch these files -->
         <script src="js/dashcam/sei-hud.js?v=0.7.1"></script>
-        <script src="js/site.js?v=0.7.1"></script>
+        <script src="js/site.js?v=1.0.0"></script>
         <script defer src="lib/maplibre-gl/maplibre-gl.js"></script>
         <script src="_framework/blazor.webassembly.js"></script>
         <script src="_content/MudBlazor/MudBlazor.min.js"></script>

@@ -30,7 +30,7 @@ public partial class Index
         {
             using var response = await HttpClient.PostAsync(
                 $"Api/PrepareEvent?path={Uri.EscapeDataString(clip.DirectoryPath)}", null);
-            result = await response.ReadFromNewtonsoftJsonAsync<PrepareEventResponse>();
+            result = await response.ReadJsonAsync<PrepareEventResponse>();
         }
         catch
         {

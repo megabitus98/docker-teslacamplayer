@@ -36,7 +36,13 @@ public class SqliteClipIndexRepository : IClipIndexRepository
     // they need are kept in memory until the table changes.
     private readonly SharedLoad<IndexedEvent[]> _events;
 
-    private sealed record IndexedEvent(string EventPath, string DirectoryPath, ClipType ClipType, long[] SegmentTicks, EventKind Kind, double Latitude, double Longitude);
+    private sealed record IndexedEvent(string EventPath, string DirectoryPath, ClipType ClipType, long[] SegmentTicks, StoredEvent Stored)
+    {
+        public EventKind Kind { get; } = EventKinds.Of(ClipType, Stored?.Reason);
+    }
+
+    // From event.json. 0/0 is no place, and 0 no time.
+    private sealed record StoredEvent(string Reason, double Latitude, double Longitude, long Ticks);
 
     public SqliteClipIndexRepository(ISettingsProvider settingsProvider)
     {
@@ -280,14 +286,13 @@ public class SqliteClipIndexRepository : IClipIndexRepository
     {
         var events = (await GetEventsAsync()).Where(e => IsSelected(e, clipTypes, kinds)).ToList();
         var items = events
-            .Where(e => e.Latitude != 0 || e.Longitude != 0)
+            .Where(e => e.Stored is { Latitude: not 0 } or { Longitude: not 0 })
             .Select(e => new EventLocation
             {
                 Path = e.EventPath,
-                Latitude = e.Latitude,
-                Longitude = e.Longitude,
-                // The list shows the time in event.json, which is not stored. This is within about a minute of it.
-                Date = new DateTime(e.SegmentTicks[^1]),
+                Latitude = e.Stored.Latitude,
+                Longitude = e.Stored.Longitude,
+                Date = new DateTime(e.Stored.Ticks > 0 ? e.Stored.Ticks : e.SegmentTicks[^1]),
                 Kind = e.Kind
             })
             .OrderByDescending(item => item.Date)
@@ -356,12 +361,12 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         await using var reasonCommand = connection.CreateCommand();
-        reasonCommand.CommandText = "SELECT directory_path, reason, IFNULL(latitude, 0), IFNULL(longitude, 0) FROM event_reasons";
-        var reasons = new Dictionary<string, (string Reason, double Latitude, double Longitude)>();
+        reasonCommand.CommandText = "SELECT directory_path, reason, IFNULL(latitude, 0), IFNULL(longitude, 0), IFNULL(event_ticks, 0) FROM event_reasons";
+        var stored = new Dictionary<string, StoredEvent>();
         await using var reasonReader = await reasonCommand.ExecuteReaderAsync();
         while (await reasonReader.ReadAsync())
         {
-            reasons[reasonReader.GetString(0)] = (reasonReader.GetString(1), reasonReader.GetDouble(2), reasonReader.GetDouble(3));
+            stored[reasonReader.GetString(0)] = new(reasonReader.GetString(1), reasonReader.GetDouble(2), reasonReader.GetDouble(3), reasonReader.GetInt64(4));
         }
 
         // Newest name first, which decides between events that share their last minute: sorting by time keeps this order
@@ -371,18 +376,18 @@ public class SqliteClipIndexRepository : IClipIndexRepository
                 group.Key.Directory,
                 group.Key.ClipType,
                 group.Select(segment => segment.StartTicks).ToArray(),
-                reasons.GetValueOrDefault(group.Key.Directory)))
+                stored.GetValueOrDefault(group.Key.Directory)))
             .OrderByDescending(e => Path.GetFileName(e.EventPath), StringComparer.Ordinal)
             .ToArray();
     });
 
-    private static IEnumerable<IndexedEvent> ToEvents(string directory, ClipType clipType, long[] ticks, (string Reason, double Latitude, double Longitude) stored)
+    private static IEnumerable<IndexedEvent> ToEvents(string directory, ClipType clipType, long[] ticks, StoredEvent stored)
     {
         if (clipType != ClipType.Recent)
         {
             // Files next to the event folders are no event: deleting "it" would delete all the others.
             if (Path.GetFileName(directory) is not ("SavedClips" or "SentryClips"))
-                yield return new IndexedEvent(directory, directory, clipType, ticks, EventKinds.Of(clipType, stored.Reason), stored.Latitude, stored.Longitude);
+                yield return new IndexedEvent(directory, directory, clipType, ticks, stored);
             yield break;
         }
 
@@ -393,7 +398,7 @@ public class SqliteClipIndexRepository : IClipIndexRepository
                 continue;
 
             var name = "recent_" + new DateTime(ticks[first]).ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
-            yield return new IndexedEvent(Path.Combine(directory, name), directory, clipType, ticks[first..next], EventKind.Recent, 0, 0);
+            yield return new IndexedEvent(Path.Combine(directory, name), directory, clipType, ticks[first..next], null);
             first = next;
         }
     }
@@ -417,25 +422,26 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         return directories;
     });
 
-    public Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason, (double Latitude, double Longitude) Location)> reasons) => RunAsync(async connection =>
+    public Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, Event Event)> events) => RunAsync(async connection =>
     {
-        if (reasons.Count == 0)
+        if (events.Count == 0)
             return;
 
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "INSERT OR REPLACE INTO event_reasons (directory_path, reason, latitude, longitude) VALUES ($directory, $reason, $latitude, $longitude)";
+        command.CommandText = "INSERT OR REPLACE INTO event_reasons (directory_path, reason, latitude, longitude, event_ticks) VALUES ($directory, $reason, $latitude, $longitude, $ticks)";
         var directoryParam = command.Parameters.Add("$directory", SqliteType.Text);
         var reasonParam = command.Parameters.Add("$reason", SqliteType.Text);
         var latitudeParam = command.Parameters.Add("$latitude", SqliteType.Real);
         var longitudeParam = command.Parameters.Add("$longitude", SqliteType.Real);
-        foreach (var (directory, reason, location) in reasons)
+        var ticksParam = command.Parameters.Add("$ticks", SqliteType.Integer);
+        foreach (var (directory, eventInfo) in events)
         {
             directoryParam.Value = directory;
-            reasonParam.Value = reason;
-            latitudeParam.Value = location.Latitude;
-            longitudeParam.Value = location.Longitude;
+            reasonParam.Value = eventInfo.Reason ?? "";
+            (latitudeParam.Value, longitudeParam.Value) = eventInfo.GetLocation();
+            ticksParam.Value = eventInfo.Timestamp.Ticks;
             await command.ExecuteNonQueryAsync();
         }
 
@@ -667,6 +673,7 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             // NULL = event.json not read yet, also after someone used v0.7.0 again. 0/0 = it names no usable place.
             await EnsureColumnAsync(connection, "event_reasons", "latitude", "REAL");
             await EnsureColumnAsync(connection, "event_reasons", "longitude", "REAL");
+            await EnsureColumnAsync(connection, "event_reasons", "event_ticks", "INTEGER");
 
             // Create indexes for pagination and filtering performance
             await using (var indexCommand = connection.CreateCommand())
