@@ -7,7 +7,7 @@ public class Settings
     public string ClipsRootPath { get; set; }
     public string CacheFilePath { get; set; }
     public string CacheDatabasePath { get; set; }
-    public bool EnableDelete { get; set; } = true;
+    public bool EnableDelete { get; set; }
     public string SpeedUnit { get; set; } = "kmh";
 
     /// <summary>"12h" or "24h" — drives all clock displays and the export timestamp burn-in.</summary>

@@ -50,7 +50,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
     private EventFilterValues _eventFilter = new();
     private TeslaCamPlayer.BlazorHosted.Client.Models.CameraFilterValues _cameraFilter = new();
 
-    private bool _enableDelete = true;
+    private bool _enableDelete;
     private string _speedUnit = "kmh";
     private string _timeFormat = TimeFormats.DefaultTimeFormat;
     private string _dateFormat = TimeFormats.DefaultDateFormat;
@@ -98,7 +98,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
         try
         {
             var config = await HttpClient.GetFromNewtonsoftJsonAsync<AppConfig>("Api/GetConfig");
-            _enableDelete = config?.EnableDelete ?? true;
+            _enableDelete = config?.EnableDelete ?? false;
             _speedUnit = config?.SpeedUnit ?? "kmh";
             _timeFormat = config?.TimeFormat ?? TimeFormats.DefaultTimeFormat;
             _dateFormat = config?.DateFormat ?? TimeFormats.DefaultDateFormat;
@@ -106,8 +106,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
         }
         catch
         {
-            // If config fetch fails, default to showing delete (backward compatibility)
-            _enableDelete = true;
+            _enableDelete = false;
             _speedUnit = "kmh";
             _timeFormat = TimeFormats.DefaultTimeFormat;
             _dateFormat = TimeFormats.DefaultDateFormat;

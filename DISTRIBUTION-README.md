@@ -69,7 +69,7 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
 
 Configure these in the WebUI settings dialog, through environment variables, or in `appsettings.json`. Saved WebUI values take precedence over environment variables until reset.
 
-There is no login: everyone who can open the page can watch all footage, delete events and change these settings. Use it in your home network only, or put it behind a VPN or a reverse proxy with a login.
+There is no login: everyone who can open the page can watch all footage and change these settings, including the one that allows deleting events. Use it in your home network only, or put it behind a VPN or a reverse proxy with a login.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -77,7 +77,7 @@ There is no login: everyone who can open the page can watch all footage, delete 
 | `CACHE_DATABASE_PATH` | SQLite database location | `./clips.db` |
 | `EXPORT_ROOT_PATH` | Where to save exports | `./wwwroot/exports` |
 | `EXPORT_RETENTION_HOURS` | Auto-delete exports after N hours | 24 |
-| `ENABLE_DELETE` | Allow deleting events in the WebUI. This removes them from your TeslaCam folder | true |
+| `ENABLE_DELETE` | Allow deleting events in the WebUI. This removes them from your TeslaCam folder | false |
 | `SPEED_UNIT` | Display speed as "mph" or "kmh" | "kmh" |
 
 ## Features

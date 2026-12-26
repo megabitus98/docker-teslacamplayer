@@ -274,11 +274,12 @@ public sealed class SettingsProviderTests : IDisposable
     }
 
     [Theory]
-    [InlineData("\"false\"", false)] // - ENABLE_DELETE="false" in docker-compose.yaml passes the quotes on
-    [InlineData("'false'", false)]
-    [InlineData(" false ", false)]
-    [InlineData("\"\"", true)]
-    [InlineData("\"", true)]
+    [InlineData("\"true\"", true)] // - ENABLE_DELETE="true" in docker-compose.yaml passes the quotes on
+    [InlineData("'true'", true)]
+    [InlineData(" true ", true)]
+    [InlineData("\"\"", false)]
+    [InlineData("\"", false)]
+    [InlineData(null, false)] // deleting is off until somebody switches it on
     public void QuotesAroundAnEnvironmentValue_AreNotPartOfIt(string value, bool enabled)
     {
         SetEnvironment("ENABLE_DELETE", value);

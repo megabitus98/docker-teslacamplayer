@@ -59,7 +59,7 @@ New clips appear in the list after you press the refresh button.
 
 ### Who can open it
 
-There is no login, so use it in your home network only. Everyone who can open the page can watch and export all footage with the places where it was recorded, delete events and change the settings. `ENABLE_DELETE=false` removes the delete button, but it can be switched on again in the settings. Do not forward its port to the internet. To use it on the road, connect through a VPN or put it behind a reverse proxy that asks for a login.
+There is no login, so use it in your home network only. Everyone who can open the page can watch and export all footage with the places where it was recorded and change the settings. Deleting events is off until you set `ENABLE_DELETE=true` or switch it on in the settings, where everyone else can do that too. Other websites that are open in the same browser cannot delete events, cancel exports or change settings. Do not forward its port to the internet. To use it on the road, connect through a VPN or put it behind a reverse proxy that asks for a login.
 
 A reverse proxy must pass addresses on unchanged, or thumbnails, the HUD and the position on the map are missing: in nginx write `proxy_pass http://your-ip:5000;` without a slash at the end, in Apache use `AllowEncodedSlashes NoDecode` together with `ProxyPass / http://your-ip:5000/ nocanon`.
 
@@ -282,7 +282,7 @@ To configure the container, pass variables at runtime using the format `<externa
 | `-e PUID=1000` | UID for permissions - see below for explanation |
 | `-e PGID=1000` | GID for permissions - see below for explanation |
 | `-e TZ=Etc/UTC` | Specify a timezone to use, see this [list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List). |
-| `-e ENABLE_DELETE=false` | Removes the delete button from the WebUI. Without it (`true`), events can be deleted from your TeslaCam folder. |
+| `-e ENABLE_DELETE=false` | Set to `true` to show a delete button in the WebUI. It deletes events from your TeslaCam folder. Off by default. |
 | `-v /config` | Appdata Path |
 | `-v /media` | Path to your 'TeslaCAM' folder |
 
