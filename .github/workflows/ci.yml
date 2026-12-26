@@ -1,7 +1,7 @@
 name: CI
 
-# Build both container images on every PR and on pushes to the long-lived
-# branches. release.yml only fires on a `v*` tag AND pushes as it builds, so
+# Run all tests and build both container images on every PR and on pushes to the
+# long-lived branches. release.yml only fires on a `v*` tag AND pushes as it builds, so
 # without this an arch-specific build failure first shows up mid-release,
 # after the tag already exists.
 #
@@ -26,6 +26,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest tests/test_workflow_architecture.py -v
+
+  tests:
+    name: Server and player tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client/package-lock.json
+
+      - name: Player tests
+        working-directory: TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client
+        run: |
+          npm ci
+          npm test
+
+      - name: Server tests
+        run: dotnet test TeslaCamPlayer/src/TeslaCamPlayer.Tests
 
   docker:
     name: Docker build (${{ matrix.arch }})
@@ -57,7 +82,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      # No registry login and no push: this job only answers "does it build".
+      # No registry login and no push: this job only answers "does it build, and does the renderer work in it".
       # Cache scope is kept separate from release.yml's so a CI run can never
       # poison the cache a real release builds from.
       - name: Build ${{ matrix.arch }} image (no push)
@@ -67,6 +92,14 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: ${{ matrix.platform }}
           push: false
+          load: true
+          tags: teslacamplayer:ci
           provenance: false
           cache-from: type=gha,scope=ci-${{ matrix.arch }}
           cache-to: type=gha,scope=ci-${{ matrix.arch }},mode=max
+
+      # In the image, because its fonts, Pillow and Python are the ones that draw the exports.
+      - name: HUD and minimap renderer tests
+        run: >-
+          docker run --rm --entrypoint python3 -w /app/teslacamplayer/lib teslacamplayer:ci
+          -m unittest discover -s tests
