@@ -7,7 +7,7 @@ default template plus the auto-generated commit list.
 
 ---
 
-## Unreleased
+## v0.7.0
 
 Playback is rebuilt so that all cameras run on one clock. Opening events, browsing the library and exporting are much faster, above all on a NAS with hard disks. A check of the whole project also fixed about a hundred bugs, most of them old.
 
@@ -15,6 +15,8 @@ Playback is rebuilt so that all cameras run on one clock. Opening events, browsi
 
 - **Export clean-up** — earlier versions deleted every file older than `EXPORT_RETENTION_HOURS` in the export folder, not only exports. If that folder held other files (your own videos, the clip index, the settings), they were deleted too. Now only files made by the app are removed.
 - **Decrypted cache** — the same was true for the size limit of the decrypted cache when `DECRYPTED_CACHE_PATH` pointed to the clips folder or to a shared folder. Now only decrypted copies are removed.
+- **Deleting events is off by default** — to keep the delete button, set `ENABLE_DELETE=true` or switch it on in Settings. If you have already set it, nothing changes.
+- Reload a page that was open during the update. Until then it cannot start exports or change anything.
 - The first start adds indexes to the database, which takes up to a minute for a large library, and then runs one refresh by itself. You can go back to v0.6.0 with the same database.
 - If you changed `TESLA_REFRESH_TOKEN` in docker-compose before this update and the old token still wins, reset the token once in Settings.
 
@@ -76,7 +78,7 @@ Playback is rebuilt so that all cameras run on one clock. Opening events, browsi
 - Without `DECRYPTED_CACHE_PATH`, decrypted clips now really go to `/config/decrypted`. Before, they were lost with every update.
 - The settings file is replaced in one step, so a full disk can no longer empty it, and only its owner can read it.
 - The settings dialog opens by itself when the clips folder is missing or invalid, shows its values at once and no longer overwrites what you type.
-- Quotes around a value in docker-compose, such as `ENABLE_DELETE="false"`, no longer make the app ignore it.
+- Quotes around a value in docker-compose, such as `ENABLE_DELETE="true"`, no longer make the app ignore it.
 
 ### On a phone and in other languages
 
@@ -93,7 +95,9 @@ Playback is rebuilt so that all cameras run on one clock. Opening events, browsi
 - The portable packages work when they are started from another folder, and their Linux instructions work on current systems.
 - Libraries with known security advisories (Microsoft.AspNetCore, SQLite) are updated.
 - An image or package that you build yourself shows its real version instead of 1.0.0.0.
-- The documentation now says clearly that there is no login and that deleting events is on by default.
+- Other websites that are open in the same browser can no longer follow or cancel your exports.
+- The documentation now says clearly that there is no login.
+- The second Dockerfile in `TeslaCamPlayer/src`, which was never the released image, is removed.
 
 ### Speed
 
