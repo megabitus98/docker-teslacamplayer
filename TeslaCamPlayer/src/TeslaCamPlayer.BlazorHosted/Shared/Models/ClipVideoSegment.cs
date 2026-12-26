@@ -1,3 +1,5 @@
+using Newtonsoft.Json;
+
 namespace TeslaCamPlayer.BlazorHosted.Shared.Models;
 
 public class ClipVideoSegment
@@ -11,6 +13,8 @@ public class ClipVideoSegment
     public VideoFile CameraRightBPillar { get; init; }
     public VideoFile CameraBack { get; init; }
 
+    // Only repeats the camera properties above; both ends compute it, so it stays out of the JSON.
+    [JsonIgnore]
     public VideoFile[] VideoFiles => [CameraFront, CameraLeftRepeater, CameraRightRepeater, CameraLeftBPillar, CameraRightBPillar, CameraBack];
 
     public int CameraAnglesCount() => VideoFiles.Count(f => f != null);

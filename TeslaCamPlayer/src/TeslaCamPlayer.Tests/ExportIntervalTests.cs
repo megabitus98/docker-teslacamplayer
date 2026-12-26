@@ -76,20 +76,10 @@ public class ExportIntervalTests
     }
 
     [Fact]
-    public void TotalSecondsSumsGapsOutNotSpan()
-    {
-        // The span here is 6 minutes; the export is only 3. Using the span would stall the progress
-        // bar and, via the HUD frame count and shortest=1 overlay, truncate the output.
-        var result = ExportInterval.Normalize(new[] { At(1, 2), At(5, 7) }, ClipStart, ClipEnd);
-        Assert.Equal(TimeSpan.FromMinutes(3).TotalSeconds, ExportInterval.TotalSeconds(result));
-    }
-
-    [Fact]
     public void HandlesNullAndEmptyInput()
     {
         Assert.Empty(ExportInterval.Normalize(null, ClipStart, ClipEnd));
         Assert.Empty(ExportInterval.Normalize(Array.Empty<ExportInterval>(), ClipStart, ClipEnd));
-        Assert.Equal(0, ExportInterval.TotalSeconds(null));
     }
 
     [Fact]

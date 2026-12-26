@@ -127,6 +127,12 @@
         pointer-events: none;
     }
 
+    .viewer-buffering {
+        position: absolute;
+        z-index: 15;
+        pointer-events: none;
+    }
+
     .fullscreen-close {
         position: absolute;
         top: 12px;
@@ -200,6 +206,11 @@
         vertical-align: baseline;
     }
 
+    /* A click anywhere closes the speed menu, also on the app bar (1300) and the drawer (1302) */
+    .controls .mud-overlay {
+        z-index: 1303 !important;
+    }
+
     .controls {
         display: flex;
         flex-direction: column;
@@ -208,8 +219,9 @@
 
         .play-pause {
             display: flex;
-            flex-direction: row;
+            flex-flow: row wrap;
             align-items: center;
+            justify-content: center;
             gap: 6px;
 
             .grid-toggle-wrapper {

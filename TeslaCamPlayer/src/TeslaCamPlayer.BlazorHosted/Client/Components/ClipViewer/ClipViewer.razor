@@ -17,19 +17,18 @@
                      style="@GetTileStyle(tile)"
                      @onclick="@(() => ToggleFullscreen(tile.Tile))"
                      @onkeydown="@(e => TileKeyDown(e, tile.Tile))">
-                    <VideoPlayer @key="@tile.VideoKey" @ref="tile.Player" Class="grid-video" VideoEnded="VideoEnded" TimeUpdate="ActiveVideoTimeUpdate" />
-                    @if (IsTileVisible(tile.Tile))
-                    {
-                        <div class="tile-label">
-                            <span class="tile-label__text">
-                                @if (tile.Tile == _triggerTile)
-                                {
-                                    <span class="tile-label__trigger-dot" aria-label="This camera triggered the event"></span>
-                                }
-                                @tile.Label
-                            </span>
-                        </div>
-                    }
+                    @* Source and playback belong to event-player.js *@
+                    <video class="grid-video" disableremoteplayback></video>
+                    @* Also while hidden: it is moved into the picture once, when the video says how big it is *@
+                    <div class="tile-label">
+                        <span class="tile-label__text">
+                            @if (tile.Tile == _triggerTile)
+                            {
+                                <span class="tile-label__trigger-dot" aria-label="This camera triggered the event"></span>
+                            }
+                            @tile.Label
+                        </span>
+                    </div>
                 </div>
             }
         </div>
@@ -42,14 +41,21 @@
             </button>
         }
 
+        @if (_isBuffering)
+        {
+            <MudProgressCircular Class="viewer-buffering" Color="Color.Default" Indeterminate="true" aria-label="Waiting for video" />
+        }
+
         <SeiHud @ref="_seiHudRef"
                 SpeedUnit="@SpeedUnit"
                 IsVisible="@_showSeiHud"
+                InstanceChanged="@ConnectHudAsync"
                 IsVisibleChanged="@OnSeiHudVisibilityChanged" />
         <SeiMinimap @ref="_seiMinimapRef"
                     Clip="@_clip"
                     IsFullscreen="@IsFullscreen"
-                    IsVisible="@_showMinimap" />
+                    IsVisible="@_showMinimap"
+                    InstanceChanged="@ConnectMinimapAsync" />
     </div>
     <div class="controls">
         @if (IsExportMode)
@@ -97,24 +103,24 @@
                       Color="Color.Secondary"
                       Overlap="true"
                       Class="playback-speed-badge">
-                <MudMenu Icon="@Icons.Material.Filled.Speed" Size="Size.Medium" AnchorOrigin="Origin.TopCenter" TransformOrigin="Origin.BottomCenter">
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(0.25))">0.25x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(0.5))">0.5x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(0.75))">0.75x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(1.0))">1.0x (Normal)</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(1.25))">1.25x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(1.5))">1.5x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(1.75))">1.75x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(2.0))">2.0x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(3.0))">3.0x</MudMenuItem>
-                    <MudMenuItem OnClick="@(() => SetPlaybackSpeedAsync(4.0))">4.0x</MudMenuItem>
+                <MudMenu @ref="_speedMenu" Icon="@Icons.Material.Filled.Speed" PopoverClass="speed-menu" Size="Size.Medium" AnchorOrigin="Origin.TopCenter" TransformOrigin="Origin.BottomCenter">
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.25))">0.25x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.5))">0.5x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(0.75))">0.75x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(1.0))">1.0x (Normal)</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(1.25))">1.25x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(1.5))">1.5x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(1.75))">1.75x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(2.0))">2.0x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(3.0))">3.0x</MudMenuItem>
+                    <MudMenuItem AutoClose="false" OnClick="@(() => SetPlaybackSpeedAsync(4.0))">4.0x</MudMenuItem>
                 </MudMenu>
             </MudBadge>
         </div>
         @if (IsExportMode)
         {
-            <div class="timeline-info-bar d-flex align-center justify-space-between mb-1" style="gap:16px; width: 100%; max-width: 1100px;">
-                <div class="d-flex align-center" style="gap:16px;">
+            <div class="timeline-info-bar d-flex flex-wrap align-center justify-space-between mb-1" style="gap:16px; width: 100%; max-width: 1100px;">
+                <div class="d-flex flex-wrap align-center" style="gap:16px;">
                     <MudText Typo="Typo.caption" Class="timeline-label">
                         <strong>Current:</strong> @GetCurrentScrubTime()
                     </MudText>
@@ -160,7 +166,7 @@
             <div class="current-time-container">@(_clip?.StartDate.ToString(TimeFormats.TimePattern(TimeFormat)))</div>
             <div class="slider-container"
                  @ref="_sliderContainerRef"
-                 @onpointermove="@OnSliderContainerPointerMove"
+                 @onpointermove="@(_draggingMarker == DragMarker.None ? default : EventCallback.Factory.Create<PointerEventArgs>(this, OnSliderContainerPointerMove))"
                  @onpointerup="@OnSliderContainerPointerUp"
                  @onpointercancel="@OnSliderContainerPointerUp">
                 @if (IsExportMode)
@@ -189,11 +195,12 @@
                            Max="@_timelineMaxSeconds"
                            Step="0.01"
                            Size="Size.Medium"
-                           @bind-Value="@TimelineValue"
+                           Value="@_timelineValue"
+                           ValueChanged="@(WithoutRender.Handle<double>(TimelineSliderChanged))"
                            Variant="Variant.Filled"
                            @onpointerdown="@TimelineSliderPointerDown"
                            @onpointerup="@TimelineSliderPointerUp"
-                           @onkeyup="@TimelineSliderKeyUp" />
+                           @onpointercancel="@TimelineSliderPointerUp" />
                 <div class="event-marker" style="@EventMarkerStyle()"></div>
                 @foreach (var segment in _clip?.Segments ?? Array.Empty<ClipVideoSegment>())
                 {

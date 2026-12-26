@@ -7,6 +7,106 @@ default template plus the auto-generated commit list.
 
 ---
 
+## Unreleased
+
+Playback is rebuilt so that all cameras run on one clock. Opening events, browsing the library and exporting are much faster, above all on a NAS with hard disks. A check of the whole project also fixed about a hundred bugs, most of them old.
+
+### Please read before you update
+
+- **Export clean-up** — earlier versions deleted every file older than `EXPORT_RETENTION_HOURS` in the export folder, not only exports. If that folder held other files (your own videos, the clip index, the settings), they were deleted too. Now only files made by the app are removed.
+- **Decrypted cache** — the same was true for the size limit of the decrypted cache when `DECRYPTED_CACHE_PATH` pointed to the clips folder or to a shared folder. Now only decrypted copies are removed.
+- The first start adds indexes to the database, which takes up to a minute for a large library, and then runs one refresh by itself. You can go back to v0.6.0 with the same database.
+- If you changed `TESLA_REFRESH_TOKEN` in docker-compose before this update and the old token still wins, reset the token once in Settings.
+
+### Playback
+
+- **Cameras stay together** — all cameras now start, pause, resume and seek as one. When one camera has to wait for data, the others wait with it instead of running ahead and staying seconds apart.
+- **Same moment in every tile** — Tesla closes the files of one minute at the same instant but opens them up to a second apart. Cameras are now lined up by that shared end, in the player and in exports.
+- **No stops between minutes** — the server hands out each camera of an event as one continuous video. Nothing is re-encoded and nothing is written to disk. Recording gaps are skipped, as before.
+- **Telemetry on the right frame** — in clips where the car drove off or parked, the HUD, map and export overlays could show values from up to half a minute away.
+- **Six cameras in Chrome** — their streams used all connections that a browser opens to one server, so everything else had to wait. They are now sent in parts.
+- After a server restart or a network error, playback goes on by itself, also for an event that was just being opened.
+- Playback pauses while the browser tab is in the background.
+- **Safari** — playback often stopped after a second or two, because Apple's player loads the car's files in pieces of a whole minute. They are now announced in pieces of about a second.
+- The HUD shows the real speed in reverse instead of 0, and the pedal bar no longer jumps to 40, 80 or 100 % when the pedal is only touched.
+- After another event is opened, the map no longer shows the place and route of the previous one. It also appears when its route could not be loaded or the connection is slow.
+
+### Library
+
+- **RecentClips are in the event list**, one entry per drive. They can be played and exported, but not deleted from the app.
+- **The boxes of the event filter work** — Honk, Saved, Other, Object detection and Acceleration detection each show or hide their own events. Clips saved from the car's launcher or by voice count as Saved.
+- Refresh, a filter change and saving settings keep the event you are watching. Previous and Next always work.
+- Links to an event and "Open Event" in the export history open every event, not only recent ones.
+- Two events with the same folder name, for example a decrypted copy next to the encrypted original, are two entries now.
+- A refresh while the media share is not mounted no longer empties the index, also in the Docker image.
+- One folder that cannot be read no longer stops the indexing, and an indexing that was interrupted continues after a restart. A new installation fills its list by itself.
+- A damaged `clips.db` is kept as `clips.db.corrupt` and filled again by itself.
+- Events in the recycle bin or in the snapshots of a network share are left out, like every folder whose name starts with a dot.
+- Folders with `+` or `%` in their name work.
+- Clip lengths stored by the first releases are corrected once.
+
+### Deleting
+
+- Only the event you were asked about is ever deleted. Before, pressing Enter and then clicking Delete twice could delete the newest event as well.
+- A wrong path sent to the API can no longer delete the whole library.
+- The decrypted copy of an encrypted event is deleted with it.
+
+### Exports
+
+- An export contains every camera that has video in the selected range, wherever the playhead stands.
+- Exports no longer go black for almost a second at every minute; the last picture stays.
+- A camera file that begins late or ends early no longer brings the cameras of an export apart.
+- In long exports the HUD and map fell behind the picture, by 0.8 s after ten minutes.
+- Exports with HUD and map overlays take about a third of the time when the processor encodes.
+- Exports with 2560x1440 and three columns always failed, and those with five cameras had a green tile.
+- The HUD no longer covers a camera name, the speed is rounded as in the player, and the location box shows where the car is, not where the event was.
+- Chinese, Japanese and Korean street names are readable.
+- After a server restart the page says that the export was stopped, and a new one can be started. Unfinished files are removed.
+- Refused or failed exports show the reason, for example a full disk or too little memory.
+- MOV exports with a minimap keep their location and "Open Event".
+- Hardware encoders that refuse very small pictures should now be used (not tested on such a card), and the log says why one is not used.
+- The resolution "Original (auto)" is now called "Auto (1920 x 1080)", which is what it always was.
+
+### Encrypted clips and settings
+
+- The Tesla login is no longer lost when you close the page during a renewal, when the disk is full, when you restart, or when two devices open the page at once.
+- A new `TESLA_REFRESH_TOKEN` replaces the stored one as soon as Tesla accepts it. Removing the token in Settings disconnects the account.
+- Events that were decrypted before open without a Tesla connection, and the page no longer asks again and again to connect the account.
+- When some cameras cannot be decrypted, the page says how many and why. An outage at Tesla is no longer reported as an expired session.
+- Without `DECRYPTED_CACHE_PATH`, decrypted clips now really go to `/config/decrypted`. Before, they were lost with every update.
+- The settings file is replaced in one step, so a full disk can no longer empty it, and only its owner can read it.
+- The settings dialog opens by itself when the clips folder is missing or invalid, shows its values at once and no longer overwrites what you type.
+- Quotes around a value in docker-compose, such as `ENABLE_DELETE="false"`, no longer make the app ignore it.
+
+### On a phone and in other languages
+
+- The newest event opens by itself, and all buttons, the filter, the speed menu and the event list can be reached.
+- Timeline and export markers are at the right place in browsers set to German, Romanian, French and other languages. Dates are shown in English for everybody.
+- The speed menu works on a touch screen. Before, a tap closed the menu without changing the speed.
+- A click anywhere closes the filter and the speed menu, and Esc closes dialogs.
+
+### Installation
+
+- After the update the page reloads itself once if the browser still has the old version.
+- The container no longer creates folders in an empty `/media` and no longer changes the owner of files in the export folder.
+- `docker-compose.yaml` works on x86-64 and arm64 and takes your TeslaCam folder from `TESLACAM_PATH` in `.env`.
+- The portable packages work when they are started from another folder, and their Linux instructions work on current systems.
+- Libraries with known security advisories (Microsoft.AspNetCore, SQLite) are updated.
+- An image or package that you build yourself shows its real version instead of 1.0.0.0.
+- The documentation now says clearly that there is no login and that deleting events is on by default.
+
+### Speed
+
+- The event list, calendar and filters answer from memory instead of reading the whole index for every request.
+- Opening an event no longer scans the whole library. Map routes are stored next to the index database, so a second visit is immediate; they are removed together with the event.
+- Clicking quickly through events cancels everything the skipped ones were still loading.
+- A library refresh reads only what changed.
+- The page itself does less: no work while paused, fewer redraws while playing, and it starts without waiting for fonts or the map.
+
+### For users of the HTTP API
+
+`GET Api/GetClips?refreshCache=true` still works. The web page now uses `POST Api/StartRefresh`, `GET Api/GetClip`, `GET Api/EventTimeline` and `GET Api/EventVideo`. `GetClipsPaged`, `GetAvailableDates` and `GetClipIndexByDate` accept `kinds`.
+
 ## v0.6.0
 
 Adds a live, game-style telemetry minimap to playback and exports, with a

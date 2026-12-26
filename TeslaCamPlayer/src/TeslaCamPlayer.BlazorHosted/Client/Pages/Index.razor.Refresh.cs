@@ -1,5 +1,6 @@
 using System;
 using System.Timers;
+using MudBlazor;
 using TeslaCamPlayer.BlazorHosted.Client.Helpers;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
@@ -7,18 +8,20 @@ namespace TeslaCamPlayer.BlazorHosted.Client.Pages;
 
 public partial class Index
 {
+    // Each reload fetches and deserializes a full page on the UI thread, next to the playing videos.
+    private static readonly TimeSpan RefreshReloadInterval = TimeSpan.FromSeconds(2);
+
     private RefreshStatus _refreshStatus = new();
 
     private int _lastRefreshProcessed = -1;
     private DateTime _lastClipsReloadUtc = DateTime.MinValue;
     private bool _seenActiveRefresh;
     private bool _refreshUiRenderPending;
+    private bool _reloadPending;
 
     private async Task RefreshEventsAsync(bool refreshCache)
     {
-        _setDatePickerInitialDate = false;
-        _loadedClips.Clear();
-        _activeClip = null;
+        _unlockDeclined = false;
 
         if (refreshCache)
         {
@@ -27,19 +30,40 @@ public partial class Index
             _lastClipsReloadUtc = DateTime.MinValue;
             _seenActiveRefresh = false;
 
-            // Trigger server-side refresh via old API (this starts background indexing)
-            _ = HttpClient.GetFromNewtonsoftJsonAsync<Clip[]>("Api/GetClips?refreshCache=true");
+            // Starts background indexing; progress arrives through the status hub
+            _ = StatusHubClient.EnsureConnectedAsync();
+            _ = StartRefreshAsync();
         }
 
-        // Reload available dates and refresh the virtualized list
-        await LoadAvailableDatesAsync();
+        await ReloadClipsAsync(waitForRunningReload: true);
+    }
 
-        if (_virtualizer != null)
+    private async Task StartRefreshAsync()
+    {
+        try
         {
-            await _virtualizer.RefreshDataAsync();
+            (await HttpClient.PostAsync("Api/StartRefresh", null)).EnsureSuccessStatusCode();
         }
+        catch (HttpRequestException)
+        {
+            _refreshStatus = new RefreshStatus(); // nothing is being indexed
+            Snackbar.Add("The library could not be refreshed.", Severity.Error);
+            await InvokeAsync(StateHasChanged);
+        }
+    }
 
-        await InvokeAsync(StateHasChanged);
+    // The list and the calendar ask only once: without this they stay empty after a short network failure.
+    private async Task ReloadAfterFailureAsync()
+    {
+        if (_reloadPending)
+            return;
+
+        _reloadPending = true;
+        await Task.Delay(RefreshReloadInterval);
+        _reloadPending = false;
+
+        _ = StatusHubClient.EnsureConnectedAsync(); // has probably failed as well
+        await ReloadClipsAsync(waitForRunningReload: true);
     }
 
     private async Task HandleRefreshStatusAsync(RefreshStatus status)
@@ -54,9 +78,10 @@ public partial class Index
             _seenActiveRefresh = true;
         }
 
-        if (status.Processed != _lastRefreshProcessed)
+        // The status sent on connect is idle: the page has just loaded its list by itself.
+        if (status.IsRefreshing && status.Processed != _lastRefreshProcessed)
         {
-            if ((now - _lastClipsReloadUtc).TotalMilliseconds >= 500)
+            if (now - _lastClipsReloadUtc >= RefreshReloadInterval)
             {
                 shouldReloadClips = true;
                 _lastClipsReloadUtc = now;
@@ -82,10 +107,13 @@ public partial class Index
             _ = ReloadClipsAsync();
         }
 
-        if (!status.IsRefreshing && _seenActiveRefresh && (status.Total > 0 || status.Processed > 0))
+        // Without a running refresh this is the status sent on connect. An empty list is loaded again then: the
+        // first indexing can have ended after it was loaded and before the hub was connected.
+        if (!status.IsRefreshing && (_seenActiveRefresh || _listWasEmpty))
         {
             _seenActiveRefresh = false;
-            _ = ReloadClipsAsync();
+            // A reload that is still running may have read the list before the last batch was stored.
+            _ = ReloadClipsAsync(waitForRunningReload: true);
         }
 
         if (!status.IsRefreshing)
@@ -110,15 +138,22 @@ public partial class Index
         await InvokeAsync(StateHasChanged);
     }
 
-    private async Task ReloadClipsAsync()
+    /// <summary>
+    /// Every change of the list goes through here: a refresh, a deleted event, another filter, a failed request.
+    /// The open event stays open. It is replaced only when it is not in the list any more, and never while the
+    /// library is being indexed.
+    /// </summary>
+    private async Task ReloadClipsAsync(bool waitForRunningReload = false)
     {
-        if (!await _clipsReloadLock.WaitAsync(0))
+        if (!await _clipsReloadLock.WaitAsync(waitForRunningReload ? Timeout.Infinite : 0))
         {
             return;
         }
 
         try
         {
+            _listWasEmpty = false;
+
             // Reload available dates
             await LoadAvailableDatesAsync();
 
@@ -138,6 +173,11 @@ public partial class Index
         finally
         {
             _clipsReloadLock.Release();
+        }
+
+        if (waitForRunningReload || _activeClip == null)
+        {
+            await InvokeAsync(KeepEventOpenAsync);
         }
     }
 }

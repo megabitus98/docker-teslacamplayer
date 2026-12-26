@@ -1,6 +1,8 @@
 using Microsoft.Data.Sqlite;
 using Serilog;
+using System.Globalization;
 using System.Threading;
+using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
 using TeslaCamPlayer.BlazorHosted.Server.Services.Interfaces;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
@@ -11,14 +13,35 @@ public class SqliteClipIndexRepository : IClipIndexRepository
 {
     private const string VideoFileColumns = "file_path, event_folder, clip_type, start_ticks, camera, duration_ticks, is_encrypted";
 
+    // Encrypted RecentClips stay out of the list: decrypting works per event folder, and they have none.
+    private static readonly string IsListed = $"(clip_type <> {(int)ClipType.Recent} OR is_encrypted = 0)";
+
+    // PRAGMA user_version. Older versions of the app leave it at 0 and ignore it.
+    private const int DurationsRepaired = 1;
+    private const int Complete = 2;
+
+    /// <summary>A longer time between the starts of two RecentClips files means that a new drive begins.</summary>
+    internal static readonly TimeSpan MaxRecentGap = TimeSpan.FromSeconds(90);
+
     private readonly ISettingsProvider _settingsProvider;
     private readonly SemaphoreSlim _initializationGate = new(1, 1);
     private bool _initialized;
     private string _initializedDatabasePath;
+    private bool _wasPutAside;
+
+    public event Action DatabaseReplaced;
+
+    // The event list, the calendar and jump-to-date all need every event of the library, on every
+    // request. Aggregating them in SQL scans every file row each time, so the few bytes per segment
+    // they need are kept in memory until the table changes.
+    private readonly SharedLoad<IndexedEvent[]> _events;
+
+    private sealed record IndexedEvent(string EventPath, string DirectoryPath, ClipType ClipType, long[] SegmentTicks, string Reason);
 
     public SqliteClipIndexRepository(ISettingsProvider settingsProvider)
     {
         _settingsProvider = settingsProvider;
+        _events = new SharedLoad<IndexedEvent[]>(LoadEventsAsync);
     }
 
     private string DatabasePath => _settingsProvider.Settings.CacheDatabasePath ?? Path.Combine(AppContext.BaseDirectory, "clips.db");
@@ -30,19 +53,17 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             var builder = new SqliteConnectionStringBuilder
             {
                 DataSource = DatabasePath,
-                Mode = SqliteOpenMode.ReadWriteCreate,
-                Cache = SqliteCacheMode.Shared
+                // No shared cache: its table locks block every reader while a batch is written, which
+                // WAL (see EnsureInitializedAsync) exists to avoid.
+                Mode = SqliteOpenMode.ReadWriteCreate
             };
             return builder.ToString();
         }
     }
 
-    public async Task<IReadOnlyList<VideoFile>> LoadVideoFilesAsync()
+    public Task<IReadOnlyList<VideoFile>> LoadVideoFilesAsync() => RunAsync<IReadOnlyList<VideoFile>>(async connection =>
     {
-        await EnsureInitializedAsync();
-
         var results = new List<VideoFile>();
-        await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
         command.CommandText = $"SELECT {VideoFileColumns} FROM video_files";
 
@@ -53,9 +74,9 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         return results;
-    }
+    });
 
-    public async Task UpsertVideoFilesAsync(IEnumerable<VideoFile> videoFiles)
+    public Task UpsertVideoFilesAsync(IEnumerable<VideoFile> videoFiles) => RunAsync(async connection =>
     {
         if (videoFiles == null)
         {
@@ -68,9 +89,6 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             return;
         }
 
-        await EnsureInitializedAsync();
-
-        await using var connection = await OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         var sqliteTransaction = (SqliteTransaction)transaction;
 
@@ -151,9 +169,10 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         await sqliteTransaction.CommitAsync();
-    }
+        _events.Invalidate();
+    });
 
-    public async Task RemoveByDirectoriesAsync(IEnumerable<string> directories)
+    public Task RemoveByDirectoriesAsync(IEnumerable<string> directories) => RunAsync(async connection =>
     {
         if (directories == null)
         {
@@ -171,9 +190,6 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             return;
         }
 
-        await EnsureInitializedAsync();
-
-        await using var connection = await OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         var sqliteTransaction = (SqliteTransaction)transaction;
 
@@ -192,84 +208,41 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         await sqliteTransaction.CommitAsync();
-    }
+        _events.Invalidate();
+    });
 
     public async Task<IReadOnlyList<EventFolderInfo>> GetDistinctEventFoldersPagedAsync(
         int skip,
         int take,
         ClipType[]? clipTypes = null,
         DateTime? fromDate = null,
-        DateTime? toDate = null)
+        DateTime? toDate = null,
+        EventKind[]? kinds = null)
+        => (await FindEventsAsync(clipTypes, fromDate, toDate, kinds))
+            .OrderByDescending(e => e.LatestTicks)
+            .Skip(skip)
+            .Take(take)
+            .ToList();
+
+    public async Task<EventFolderInfo> FindEventAsync(string eventPath)
+        => (await GetEventsAsync())
+            .Where(e => PathSafety.AreEqual(e.EventPath, eventPath))
+            .Select(e => ToInfo(e, e.SegmentTicks[^1]))
+            .FirstOrDefault();
+
+    public Task<IReadOnlyList<VideoFile>> LoadVideoFilesAsync(EventFolderInfo indexedEvent) => RunAsync<IReadOnlyList<VideoFile>>(async connection =>
     {
-        await EnsureInitializedAsync();
-
-        var results = new List<EventFolderInfo>();
-        await using var connection = await OpenConnectionAsync();
-        await using var command = connection.CreateCommand();
-
-        var whereClause = BuildWhereClause(command, clipTypes, fromDate, toDate);
-
-        command.CommandText = $@"
-            SELECT event_folder, directory_path, clip_type, MAX(start_ticks) as latest_ticks
-            FROM video_files
-            {whereClause}
-            GROUP BY event_folder
-            ORDER BY latest_ticks DESC
-            LIMIT $take OFFSET $skip";
-
-        var skipParam = command.CreateParameter();
-        skipParam.ParameterName = "$skip";
-        skipParam.Value = skip;
-        command.Parameters.Add(skipParam);
-
-        var takeParam = command.CreateParameter();
-        takeParam.ParameterName = "$take";
-        takeParam.Value = take;
-        command.Parameters.Add(takeParam);
-
-        await using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-        {
-            results.Add(new EventFolderInfo
-            {
-                EventFolder = reader.IsDBNull(0) ? string.Empty : reader.GetString(0),
-                DirectoryPath = reader.IsDBNull(1) ? null : reader.GetString(1),
-                ClipType = (ClipType)reader.GetInt32(2),
-                LatestTicks = reader.GetInt64(3)
-            });
-        }
-
-        return results;
-    }
-
-    public async Task<IReadOnlyList<VideoFile>> LoadVideoFilesByEventFoldersAsync(IEnumerable<string> eventFolders)
-    {
-        var folderList = eventFolders?.ToList();
-        if (folderList == null || folderList.Count == 0)
-        {
-            return Array.Empty<VideoFile>();
-        }
-
-        await EnsureInitializedAsync();
-
         var results = new List<VideoFile>();
-        await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
-
-        var folderParams = string.Join(", ", folderList.Select((_, i) => $"$folder{i}"));
         command.CommandText = $@"
             SELECT {VideoFileColumns}
             FROM video_files
-            WHERE event_folder IN ({folderParams})
-            ORDER BY event_folder, start_ticks";
-
-        for (int i = 0; i < folderList.Count; i++)
-        {
-            var param = command.CreateParameter();
-            param.ParameterName = $"$folder{i}";
-            param.Value = folderList[i] ?? (object)DBNull.Value;
-            command.Parameters.Add(param);
-        }
+            WHERE directory_path = $directory AND clip_type = $clip_type AND start_ticks BETWEEN $first AND $last AND {IsListed}
+            ORDER BY start_ticks";
+        command.Parameters.AddWithValue("$directory", indexedEvent.DirectoryPath);
+        command.Parameters.AddWithValue("$clip_type", (int)indexedEvent.ClipType);
+        command.Parameters.AddWithValue("$first", indexedEvent.FirstTicks);
+        command.Parameters.AddWithValue("$last", indexedEvent.LastTicks);
 
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync())
@@ -278,95 +251,200 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         return results;
-    }
+    });
 
     public async Task<int> GetTotalEventCountAsync(
         ClipType[]? clipTypes = null,
         DateTime? fromDate = null,
-        DateTime? toDate = null)
+        DateTime? toDate = null,
+        EventKind[]? kinds = null)
+        => (await FindEventsAsync(clipTypes, fromDate, toDate, kinds)).Count;
+
+    public async Task<IReadOnlyList<DateTime>> GetAvailableDatesAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null)
+        => (await FindEventsAsync(clipTypes, kinds: kinds))
+            .Select(e => e.LatestTicks / TimeSpan.TicksPerDay)
+            .Distinct()
+            .OrderDescending()
+            .Select(day => new DateTime(day * TimeSpan.TicksPerDay))
+            .ToList();
+
+    public async Task<int> GetEventIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null, EventKind[]? kinds = null)
     {
-        await EnsureInitializedAsync();
-
-        await using var connection = await OpenConnectionAsync();
-        await using var command = connection.CreateCommand();
-
-        var whereClause = BuildWhereClause(command, clipTypes, fromDate, toDate);
-
-        command.CommandText = $@"
-            SELECT COUNT(DISTINCT event_folder)
-            FROM video_files
-            {whereClause}";
-
-        var result = await command.ExecuteScalarAsync();
-        return Convert.ToInt32(result);
+        // The list is newest first, so the index of the first event on the target date equals the
+        // number of events that are newer than the end of that date.
+        var endOfDayTicks = date.Date.AddDays(1).Ticks;
+        return (await FindEventsAsync(clipTypes, kinds: kinds)).Count(e => e.LatestTicks >= endOfDayTicks);
     }
 
-    public async Task<IReadOnlyList<DateTime>> GetAvailableDatesAsync(ClipType[]? clipTypes = null)
+    // Every event with at least one segment that matches the filters, dated by its latest such segment.
+    private async Task<List<EventFolderInfo>> FindEventsAsync(ClipType[]? clipTypes, DateTime? fromDate = null, DateTime? toDate = null, EventKind[]? kinds = null)
     {
-        await EnsureInitializedAsync();
+        var fromTicks = fromDate?.Ticks ?? long.MinValue;
+        var toTicks = toDate?.Ticks ?? long.MaxValue;
+        var matches = new List<EventFolderInfo>();
 
-        await using var connection = await OpenConnectionAsync();
+        foreach (var indexedEvent in await GetEventsAsync())
+        {
+            if (!IsSelected(indexedEvent.ClipType, clipTypes) || !IsSelected(EventKinds.Of(indexedEvent.ClipType, indexedEvent.Reason), kinds))
+                continue;
+
+            var latest = Array.FindLast(indexedEvent.SegmentTicks, ticks => ticks >= fromTicks && ticks <= toTicks);
+            if (latest > 0)
+                matches.Add(ToInfo(indexedEvent, latest));
+        }
+
+        return matches;
+    }
+
+    private static EventFolderInfo ToInfo(IndexedEvent indexedEvent, long latestTicks) => new()
+    {
+        EventPath = indexedEvent.EventPath,
+        DirectoryPath = indexedEvent.DirectoryPath,
+        ClipType = indexedEvent.ClipType,
+        FirstTicks = indexedEvent.SegmentTicks[0],
+        LastTicks = indexedEvent.SegmentTicks[^1],
+        LatestTicks = latestTicks
+    };
+
+    private static bool IsSelected<T>(T value, T[]? selected)
+        => selected is not { Length: > 0 } || selected.Contains(value);
+
+    private async Task<IndexedEvent[]> GetEventsAsync()
+    {
+        // First, because it drops the events of the previous database when the path was changed.
+        await RunAsync(_ => Task.CompletedTask);
+        return await _events.GetAsync();
+    }
+
+    private Task<IndexedEvent[]> LoadEventsAsync() => RunAsync(async connection =>
+    {
         await using var command = connection.CreateCommand();
-
-        var whereClause = BuildWhereClause(command, clipTypes);
-
-        // Get distinct dates by truncating ticks to day boundary
-        // SQLite doesn't have native date functions for ticks, so we compute day boundaries
         command.CommandText = $@"
-            SELECT DISTINCT (start_ticks / {TimeSpan.TicksPerDay}) * {TimeSpan.TicksPerDay} as day_ticks
-            FROM video_files
-            {whereClause}
-            ORDER BY day_ticks DESC";
+            SELECT DISTINCT directory_path, clip_type, start_ticks FROM video_files WHERE {IsListed}
+            ORDER BY directory_path, clip_type, start_ticks";
 
-        var results = new List<DateTime>();
+        var segments = new List<(string Directory, ClipType ClipType, long StartTicks)>();
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync())
         {
-            var dayTicks = reader.GetInt64(0);
-            results.Add(new DateTime(dayTicks));
+            segments.Add((
+                reader.IsDBNull(0) ? string.Empty : reader.GetString(0),
+                (ClipType)reader.GetInt32(1),
+                reader.GetInt64(2)));
         }
 
-        return results;
+        await using var reasonCommand = connection.CreateCommand();
+        reasonCommand.CommandText = "SELECT directory_path, reason FROM event_reasons";
+        var reasons = new Dictionary<string, string>();
+        await using var reasonReader = await reasonCommand.ExecuteReaderAsync();
+        while (await reasonReader.ReadAsync())
+        {
+            reasons[reasonReader.GetString(0)] = reasonReader.GetString(1);
+        }
+
+        // Newest name first, which decides between events that share their last minute: sorting by time keeps this order
+        return segments
+            .GroupBy(segment => (segment.Directory, segment.ClipType))
+            .SelectMany(group => ToEvents(
+                group.Key.Directory,
+                group.Key.ClipType,
+                group.Select(segment => segment.StartTicks).ToArray(),
+                reasons.GetValueOrDefault(group.Key.Directory)))
+            .OrderByDescending(e => Path.GetFileName(e.EventPath), StringComparer.Ordinal)
+            .ToArray();
+    });
+
+    private static IEnumerable<IndexedEvent> ToEvents(string directory, ClipType clipType, long[] ticks, string reason)
+    {
+        if (clipType != ClipType.Recent)
+        {
+            // Files next to the event folders are no event: deleting "it" would delete all the others.
+            if (Path.GetFileName(directory) is not ("SavedClips" or "SentryClips"))
+                yield return new IndexedEvent(directory, directory, clipType, ticks, reason);
+            yield break;
+        }
+
+        // All drives lie in one folder, so each one gets a made-up folder in it that nothing on the disk has.
+        for (int first = 0, next = 1; next <= ticks.Length; next++)
+        {
+            if (next < ticks.Length && ticks[next] - ticks[next - 1] <= MaxRecentGap.Ticks)
+                continue;
+
+            var name = "recent_" + new DateTime(ticks[first]).ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
+            yield return new IndexedEvent(Path.Combine(directory, name), directory, clipType, ticks[first..next], null);
+            first = next;
+        }
     }
 
-    public async Task<int> GetEventIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null)
+    public Task<IReadOnlyList<string>> GetDirectoriesWithoutReasonAsync() => RunAsync<IReadOnlyList<string>>(async connection =>
     {
-        await EnsureInitializedAsync();
-
-        await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
-
-        var whereClause = BuildWhereClause(command, clipTypes);
-
-        // The list is ORDER BY latest_ticks DESC, so the index of the first event on the
-        // target date equals the number of events whose latest_ticks is strictly greater
-        // than the end of that date (i.e. events that appear before it in the list).
-        var endOfDayTicks = date.Date.AddDays(1).Ticks;
-
-        var endOfDayParam = command.CreateParameter();
-        endOfDayParam.ParameterName = "$endOfDayTicks";
-        endOfDayParam.Value = endOfDayTicks;
-        command.Parameters.Add(endOfDayParam);
-
-        // Count distinct event folders whose latest_ticks >= endOfDayTicks (strictly after the target date)
+        // Not the encrypted events, their event.json is encrypted too
         command.CommandText = $@"
-            SELECT COUNT(*) FROM (
-                SELECT event_folder, MAX(start_ticks) as latest_ticks
-                FROM video_files
-                {whereClause}
-                GROUP BY event_folder
-                HAVING latest_ticks >= $endOfDayTicks
-            )";
+            SELECT directory_path FROM video_files WHERE clip_type <> {(int)ClipType.Recent}
+            GROUP BY directory_path
+            HAVING MAX(is_encrypted) = 0 AND directory_path NOT IN (SELECT directory_path FROM event_reasons)";
 
-        var result = await command.ExecuteScalarAsync();
-        return Convert.ToInt32(result);
+        var directories = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            directories.Add(reader.GetString(0));
+        }
+
+        return directories;
+    });
+
+    public Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason)> reasons) => RunAsync(async connection =>
+    {
+        if (reasons.Count == 0)
+            return;
+
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT OR REPLACE INTO event_reasons (directory_path, reason) VALUES ($directory, $reason)";
+        var directoryParam = command.Parameters.Add("$directory", SqliteType.Text);
+        var reasonParam = command.Parameters.Add("$reason", SqliteType.Text);
+        foreach (var (directory, reason) in reasons)
+        {
+            directoryParam.Value = directory;
+            reasonParam.Value = reason;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await transaction.CommitAsync();
+        _events.Invalidate();
+    });
+
+    public Task<bool> IsCompleteAsync()
+        => RunAsync(async connection => await GetVersionAsync(connection) >= Complete);
+
+    public Task SetCompleteAsync(bool complete) => RunAsync(async connection =>
+    {
+        // After a failed upgrade it stays at 0, or the durations would never be repaired
+        if (await GetVersionAsync(connection) >= DurationsRepaired)
+            await SetVersionAsync(connection, complete ? Complete : DurationsRepaired);
+    });
+
+    private static async Task<long> GetVersionAsync(SqliteConnection connection, SqliteTransaction transaction = null)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "PRAGMA user_version";
+        return (long)(await command.ExecuteScalarAsync() ?? 0L);
     }
 
-    public async Task<long?> GetMaxStartTicksAsync()
+    private static async Task SetVersionAsync(SqliteConnection connection, int version, SqliteTransaction transaction = null)
     {
-        await EnsureInitializedAsync();
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"PRAGMA user_version = {version}";
+        await command.ExecuteNonQueryAsync();
+    }
 
-        await using var connection = await OpenConnectionAsync();
+    public Task<long?> GetMaxStartTicksAsync() => RunAsync<long?>(async connection =>
+    {
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT MAX(start_ticks) FROM video_files";
 
@@ -375,14 +453,11 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             return null;
 
         return Convert.ToInt64(result);
-    }
+    });
 
-    public async Task<HashSet<string>> GetAllFilePathsAsync()
+    public Task<HashSet<string>> GetAllFilePathsAsync() => RunAsync(async connection =>
     {
-        await EnsureInitializedAsync();
-
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT file_path FROM video_files";
 
@@ -393,9 +468,9 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         }
 
         return paths;
-    }
+    });
 
-    public async Task RemoveByFilePathsAsync(IEnumerable<string> filePaths)
+    public Task RemoveByFilePathsAsync(IEnumerable<string> filePaths) => RunAsync(async connection =>
     {
         if (filePaths == null)
             return;
@@ -404,9 +479,6 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         if (pathList.Count == 0)
             return;
 
-        await EnsureInitializedAsync();
-
-        await using var connection = await OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         var sqliteTransaction = (SqliteTransaction)transaction;
 
@@ -433,7 +505,79 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             await command.ExecuteNonQueryAsync();
         }
 
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = sqliteTransaction;
+            command.CommandText = @"DELETE FROM event_reasons
+                WHERE NOT EXISTS (SELECT 1 FROM video_files WHERE video_files.directory_path = event_reasons.directory_path)";
+            await command.ExecuteNonQueryAsync();
+        }
+
         await sqliteTransaction.CommitAsync();
+        _events.Invalidate();
+    });
+
+    private Task RunAsync(Func<SqliteConnection, Task> action) => RunAsync(async connection =>
+    {
+        await action(connection);
+        return true;
+    });
+
+    // The index is only a copy of what is on the disk. A file that SQLite calls damaged is put aside, and the action
+    // runs again on a new one.
+    private async Task<T> RunAsync<T>(Func<SqliteConnection, Task<T>> action)
+    {
+        try
+        {
+            return await OpenAndRunAsync();
+        }
+        catch (SqliteException ex) when (IsDamaged(ex))
+        {
+            await PutDatabaseAsideAsync(ex);
+            return await OpenAndRunAsync();
+        }
+
+        async Task<T> OpenAndRunAsync()
+        {
+            await EnsureInitializedAsync();
+
+            await using var connection = new SqliteConnection(ConnectionString);
+            await connection.OpenAsync();
+            return await action(connection);
+        }
+    }
+
+    // SQLITE_CORRUPT and SQLITE_NOTADB. A full disk or a busy or read-only file is no reason to give up the index.
+    private static bool IsDamaged(SqliteException ex) => ex.SqliteErrorCode is 11 or 26;
+
+    private async Task PutDatabaseAsideAsync(SqliteException reason)
+    {
+        await _initializationGate.WaitAsync();
+        try
+        {
+            if (_wasPutAside)
+                return; // by a request that ran at the same time, or the new one is damaged as well: then it is the disk
+
+            var databasePath = DatabasePath;
+            var keptPath = databasePath + ".corrupt";
+            for (var i = 2; File.Exists(keptPath); i++)
+                keptPath = $"{databasePath}.corrupt{i}";
+
+            Log.Error(reason, "The clip index {DatabasePath} is damaged. It is moved to {KeptPath}, and a new one is filled from the clips folder.", databasePath, keptPath);
+            SqliteConnection.ClearAllPools();
+            File.Move(databasePath, keptPath);
+            if (File.Exists(databasePath + "-wal"))
+                File.Move(databasePath + "-wal", keptPath + "-wal");
+            File.Delete(databasePath + "-shm");
+            _wasPutAside = true;
+            _initialized = false;
+        }
+        finally
+        {
+            _initializationGate.Release();
+        }
+
+        DatabaseReplaced?.Invoke();
     }
 
     private async Task EnsureInitializedAsync()
@@ -486,7 +630,8 @@ public class SqliteClipIndexRepository : IClipIndexRepository
                         camera INTEGER NOT NULL,
                         duration_ticks INTEGER NOT NULL,
                         is_encrypted INTEGER NOT NULL DEFAULT 0
-                    )";
+                    );
+                    CREATE TABLE IF NOT EXISTS event_reasons (directory_path TEXT PRIMARY KEY, reason TEXT NOT NULL)";
                 await command.ExecuteNonQueryAsync();
             }
 
@@ -500,12 +645,39 @@ public class SqliteClipIndexRepository : IClipIndexRepository
                     CREATE INDEX IF NOT EXISTS idx_video_files_clip_type ON video_files(clip_type);
                     CREATE INDEX IF NOT EXISTS idx_video_files_start_ticks ON video_files(start_ticks DESC);
                     CREATE INDEX IF NOT EXISTS idx_video_files_type_date ON video_files(clip_type, start_ticks DESC);
-                    CREATE INDEX IF NOT EXISTS idx_video_files_event_folder ON video_files(event_folder);
-                    CREATE INDEX IF NOT EXISTS idx_video_files_directory_path ON video_files(directory_path);
                 ";
                 await indexCommand.ExecuteNonQueryAsync();
             }
 
+            // Needs some room for a large library. The list works without it too, only slower.
+            try
+            {
+                await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
+                await using var upgrade = connection.CreateCommand();
+                upgrade.Transaction = transaction;
+                // Holds everything LoadEventsAsync reads, so it does not visit every row of the table. The first two are
+                // what older versions used instead.
+                upgrade.CommandText = @"
+                    DROP INDEX IF EXISTS idx_video_files_event_folder;
+                    DROP INDEX IF EXISTS idx_video_files_directory_path;
+                    CREATE INDEX IF NOT EXISTS idx_video_files_event_segments ON video_files(directory_path, clip_type, start_ticks, is_encrypted);
+                ";
+                await upgrade.ExecuteNonQueryAsync();
+
+                if (await GetVersionAsync(connection, transaction) < DurationsRepaired)
+                {
+                    await RepairDurationsAsync(connection, transaction);
+                    await SetVersionAsync(connection, DurationsRepaired, transaction);
+                }
+
+                await transaction.CommitAsync();
+            }
+            catch (SqliteException ex) when (!IsDamaged(ex))
+            {
+                Log.Warning(ex, "The clip index could not be upgraded and is used as it is. Is the disk of {DatabasePath} full?", databasePath);
+            }
+
+            _events.Invalidate();
             _initialized = true;
             _initializedDatabasePath = databasePath;
         }
@@ -518,6 +690,23 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         {
             _initializationGate.Release();
         }
+    }
+
+    // Before v0.2.0 the "59.97" of ffprobe was stored as 59 s and 97 ms, and the cameras are lined up by their durations.
+    // An event is that old when all its rows have whole milliseconds below 100. For a single row that is chance in one
+    // of a hundred, so events with very few files are left alone.
+    private static async Task RepairDurationsAsync(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = @"
+            UPDATE video_files SET duration_ticks = duration_ticks + 9 * (duration_ticks % 10000000)
+            WHERE is_encrypted = 0 AND directory_path IN (
+                SELECT directory_path FROM video_files WHERE is_encrypted = 0 GROUP BY directory_path
+                HAVING COUNT(*) >= 4 AND MAX(duration_ticks % 10000000) < 1000000 AND MAX(duration_ticks % 10000) = 0)";
+        var repaired = await command.ExecuteNonQueryAsync();
+        if (repaired > 0)
+            Log.Information("Repaired the durations of {Count} files that a version before v0.2.0 had indexed.", repaired);
     }
 
     private static async Task EnsureColumnAsync(SqliteConnection connection, string table, string column, string definition)
@@ -551,21 +740,6 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         return normalized.TrimEnd(Path.DirectorySeparatorChar);
     }
 
-    private async Task<SqliteConnection> OpenConnectionAsync()
-    {
-        var connection = new SqliteConnection(ConnectionString);
-        try
-        {
-            await connection.OpenAsync();
-            return connection;
-        }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
-    }
-
     private static VideoFile MapVideoFile(SqliteDataReader reader)
     {
         var filePath = reader.GetString(0);
@@ -580,42 +754,5 @@ public class SqliteClipIndexRepository : IClipIndexRepository
             Duration = TimeSpan.FromTicks(reader.GetInt64(5)),
             IsEncrypted = reader.GetInt32(6) != 0
         };
-    }
-
-    private static string BuildWhereClause(SqliteCommand command, ClipType[] clipTypes, DateTime? fromDate = null, DateTime? toDate = null)
-    {
-        var whereClauses = new List<string>();
-        if (clipTypes is { Length: > 0 })
-        {
-            var typeParams = string.Join(", ", clipTypes.Select((_, i) => $"$type{i}"));
-            whereClauses.Add($"clip_type IN ({typeParams})");
-            for (int i = 0; i < clipTypes.Length; i++)
-            {
-                var param = command.CreateParameter();
-                param.ParameterName = $"$type{i}";
-                param.Value = (int)clipTypes[i];
-                command.Parameters.Add(param);
-            }
-        }
-
-        if (fromDate.HasValue)
-        {
-            whereClauses.Add("start_ticks >= $fromTicks");
-            var param = command.CreateParameter();
-            param.ParameterName = "$fromTicks";
-            param.Value = fromDate.Value.Ticks;
-            command.Parameters.Add(param);
-        }
-
-        if (toDate.HasValue)
-        {
-            whereClauses.Add("start_ticks <= $toTicks");
-            var param = command.CreateParameter();
-            param.ParameterName = "$toTicks";
-            param.Value = toDate.Value.Ticks;
-            command.Parameters.Add(param);
-        }
-
-        return whereClauses.Count > 0 ? $"WHERE {string.Join(" AND ", whereClauses)}" : "";
     }
 }

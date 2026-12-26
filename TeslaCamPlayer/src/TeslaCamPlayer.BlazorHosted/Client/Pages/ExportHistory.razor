@@ -2,6 +2,8 @@
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
 @inject HttpClient Http
 @inject NavigationManager NavigationManager
+@inject ISnackbar Snackbar
+@implements IDisposable
 
 <div class="pa-4" style="width:100%; height:100%; box-sizing:border-box;">
     <MudText Typo="Typo.h5" Class="mb-2">Export History</MudText>
@@ -61,17 +63,21 @@
 
 @code {
     private List<ExportItem> _items = new();
-    private System.Timers.Timer _timer;
+    private readonly PeriodicTimer _timer = new(TimeSpan.FromSeconds(1));
     private readonly HashSet<string> _canceling = new();
     private readonly HashSet<string> _deleting = new();
 
     protected override async Task OnInitializedAsync()
     {
-        _timer = new System.Timers.Timer(1000);
-        _timer.Elapsed += async (_, __) => await InvokeAsync(async () => await LoadAsync());
-        _timer.Enabled = true;
-        await LoadAsync();
+        // One request after the other: with many exports an answer can take longer than a second
+        do
+        {
+            await LoadAsync();
+        }
+        while (await _timer.WaitForNextTickAsync());
     }
+
+    public void Dispose() => _timer.Dispose();
 
     private async Task LoadAsync()
     {
@@ -134,6 +140,10 @@
             {
                 // Remove from list and reload
                 await LoadAsync();
+            }
+            else
+            {
+                Snackbar.Add(await response.ReadErrorAsync(), Severity.Error);
             }
         }
         catch { }

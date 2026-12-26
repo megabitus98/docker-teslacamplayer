@@ -7,9 +7,9 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
 ### Windows
 
 1. **Install Prerequisites:**
-   - Download and install FFmpeg: https://ffmpeg.org/download.html
+   - Download and install FFmpeg 6.1 or newer: https://ffmpeg.org/download.html
      - Add to PATH or place `ffmpeg.exe` in the application folder
-   - Download and install Python 3.8+: https://www.python.org/downloads/
+   - Download and install Python 3.9 to 3.14: https://www.python.org/downloads/ (for 3.15, one of the renderer dependencies has no ready package yet)
    - Install renderer dependencies: Open Command Prompt and run `pip install Pillow mapbox-vector-tile==2.2.0`
 
 2. **Configure:**
@@ -22,11 +22,11 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
 
 ### Linux
 
-1. **Install Prerequisites:**
+1. **Install Prerequisites** (ffmpeg 6.1 or newer: Ubuntu 24.04, Debian 13 or later):
    ```bash
    sudo apt update
-   sudo apt install ffmpeg python3 python3-pip
-   pip3 install Pillow mapbox-vector-tile==2.2.0
+   sudo apt install ffmpeg python3 python3-pip fonts-dejavu-core libicu-dev
+   pip3 install --break-system-packages Pillow mapbox-vector-tile==2.2.0
    ```
 
 2. **Configure:**
@@ -40,9 +40,36 @@ A web-based viewer for Tesla dashcam videos with support for viewing multiple ca
    ```
    - Open browser to http://localhost:5000
 
+### macOS
+
+1. **Install Prerequisites** with [Homebrew](https://brew.sh/):
+   ```bash
+   brew install ffmpeg@7 python@3.14
+   ```
+   The current `ffmpeg` of Homebrew cannot write text into a video, which exports need.
+
+2. **Configure:**
+   - Edit `appsettings.json`
+   - Set `ClipsRootPath` to your TeslaCam folder (e.g., `"/Volumes/TeslaCam/TeslaCam"`)
+
+3. **Prepare once** in Terminal, in the unpacked folder. macOS blocks downloaded programs that Apple has not checked; the first line allows this one:
+   ```bash
+   xattr -dr com.apple.quarantine .
+   python3.14 -m venv venv
+   venv/bin/pip install Pillow mapbox-vector-tile==2.2.0
+   ```
+
+4. **Run:**
+   ```bash
+   PATH="$PWD/venv/bin:$(brew --prefix ffmpeg@7)/bin:$PATH" ./run.sh
+   ```
+   - Open browser to http://localhost:5000
+
 ## Configuration Options
 
 Configure these in the WebUI settings dialog, through environment variables, or in `appsettings.json`. Saved WebUI values take precedence over environment variables until reset.
+
+There is no login: everyone who can open the page can watch all footage, delete events and change these settings. Use it in your home network only, or put it behind a VPN or a reverse proxy with a login.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -50,7 +77,7 @@ Configure these in the WebUI settings dialog, through environment variables, or 
 | `CACHE_DATABASE_PATH` | SQLite database location | `./clips.db` |
 | `EXPORT_ROOT_PATH` | Where to save exports | `./wwwroot/exports` |
 | `EXPORT_RETENTION_HOURS` | Auto-delete exports after N hours | 24 |
-| `ENABLE_DELETE` | Allow deleting clips via UI | false |
+| `ENABLE_DELETE` | Allow deleting events in the WebUI. This removes them from your TeslaCam folder | true |
 | `SPEED_UNIT` | Display speed as "mph" or "kmh" | "kmh" |
 
 ## Features
@@ -63,7 +90,7 @@ Configure these in the WebUI settings dialog, through environment variables, or 
   - Autopilot state, blinkers
   - GPS location overlay
 - Dark mode UI
-- Real-time indexing of new clips
+- New clips are added when you press Refresh
 
 ## Troubleshooting
 
@@ -73,7 +100,7 @@ Configure these in the WebUI settings dialog, through environment variables, or 
 
 ### "HUD renderer failed"
 - Verify Python 3 is installed and in PATH
-- Install renderer dependencies: `pip install Pillow mapbox-vector-tile==2.2.0` (Windows) or `pip3 install Pillow mapbox-vector-tile==2.2.0` (Linux)
+- Install renderer dependencies: `pip install Pillow mapbox-vector-tile==2.2.0` (Windows) or `pip3 install --break-system-packages Pillow mapbox-vector-tile==2.2.0` (Linux)
 - Check that `lib\hud_renderer.py` exists
 
 ### "Configured clips root path doesn't exist"

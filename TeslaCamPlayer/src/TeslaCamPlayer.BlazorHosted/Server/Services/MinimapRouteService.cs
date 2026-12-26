@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Caching.Memory;
+using Serilog;
 using TeslaCamPlayer.BlazorHosted.Server.Models;
 using TeslaCamPlayer.BlazorHosted.Server.Services.Interfaces;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
@@ -19,17 +21,20 @@ public sealed class MinimapRouteService : IMinimapRouteService
     private static readonly TimeSpan SegmentSeamTolerance = TimeSpan.FromSeconds(2);
 
     private readonly ISeiParserService _seiParser;
-    private readonly IMp4TimingService _mp4Timing;
     private readonly IMemoryCache _cache;
+    private readonly MinimapRouteStore _store;
+
+    // One scan per event at a time. ponytail: gates are never removed, ~100 bytes per event ever opened.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(StringComparer.Ordinal);
 
     public MinimapRouteService(
         ISeiParserService seiParser,
-        IMp4TimingService mp4Timing,
-        IMemoryCache cache)
+        IMemoryCache cache,
+        MinimapRouteStore store)
     {
         _seiParser = seiParser;
-        _mp4Timing = mp4Timing;
         _cache = cache;
+        _store = store;
     }
 
     public async Task<MinimapRouteResponse> BuildRouteAsync(
@@ -44,29 +49,66 @@ public sealed class MinimapRouteService : IMinimapRouteService
             return cached;
         }
 
-        var response = await ExtractRouteAsync(clip, cancellationToken);
-        _cache.Set(
-            cacheKey,
-            response,
-            new MemoryCacheEntryOptions
+        // A caller that gives up takes its scan with it; the next one waiting starts over from a warm page cache.
+        var gate = _gates.GetOrAdd(clip.DirectoryPath ?? "", _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_cache.TryGetValue(cacheKey, out cached))
             {
-                Size = 1,
-                SlidingExpiration = TimeSpan.FromMinutes(20),
-                AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(2)
-            });
+                return cached;
+            }
 
-        return response;
+            var isStorable = IsStorable(clip);
+            var points = isStorable ? _store.TryLoad(clip.DirectoryPath, cacheKey) : null;
+            if (points == null)
+            {
+                (points, var isComplete) = await ExtractPointsAsync(clip, cancellationToken);
+                if (isStorable && isComplete)
+                {
+                    _store.Save(clip.DirectoryPath, cacheKey, points);
+                }
+            }
+
+            var response = new MinimapRouteResponse
+            {
+                Points = points,
+                FallbackLocation = clip.Event?.GetStreetAndCity() ?? ""
+            };
+            _cache.Set(
+                cacheKey,
+                response,
+                new MemoryCacheEntryOptions
+                {
+                    Size = 1,
+                    SlidingExpiration = TimeSpan.FromMinutes(20),
+                    AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(2)
+                });
+
+            return response;
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
-    private async Task<MinimapRouteResponse> ExtractRouteAsync(
+    public void RemoveRoute(string clipDirectoryPath) => _store.Remove(clipDirectoryPath);
+
+    // Encrypted events play from temporary decrypted copies elsewhere; their route must not outlive those.
+    private static bool IsStorable(Clip clip)
+        => !string.IsNullOrWhiteSpace(clip.DirectoryPath) &&
+           clip.Segments
+               .Select(segment => segment.CameraFront?.FilePath)
+               .Where(path => !string.IsNullOrWhiteSpace(path))
+               .All(path => string.Equals(Path.GetDirectoryName(path), clip.DirectoryPath, StringComparison.OrdinalIgnoreCase));
+
+    private async Task<(List<MinimapRoutePoint> Points, bool IsComplete)> ExtractPointsAsync(
         Clip clip,
         CancellationToken cancellationToken)
     {
-        var result = new MinimapRouteResponse
-        {
-            FallbackLocation = clip.Event?.GetStreetAndCity() ?? ""
-        };
-
+        var points = new List<MinimapRoutePoint>();
+        var isComplete = true;
         MinimapRoutePoint previousPoint = null;
         DateTime? previousSegmentEnd = null;
         var breakBeforeNextValidPoint = true;
@@ -89,12 +131,21 @@ public sealed class MinimapRouteService : IMinimapRouteService
                 continue;
             }
 
-            var messages = _seiParser.ExtractSeiMessages(front.FilePath);
-            var timeline = messages.Count > 0
-                ? await _mp4Timing.GetFrameTimelineAsync(front.FilePath)
-                : null;
+            SeiTelemetry telemetry;
+            try
+            {
+                telemetry = await _seiParser.ReadTelemetryAsync(front.FilePath, cancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warning(ex, "Minimap route skips unreadable {Path}", front.FilePath);
+                isComplete = false;
+                breakBeforeNextValidPoint = true;
+                continue;
+            }
 
-            if (messages.Count == 0 ||
+            var (frames, timeline) = telemetry;
+            if (frames.Count == 0 ||
                 timeline?.FrameStartsMs == null ||
                 timeline.FrameStartsMs.Length == 0)
             {
@@ -102,7 +153,7 @@ public sealed class MinimapRouteService : IMinimapRouteService
                 continue;
             }
 
-            var usableFrameCount = Math.Min(messages.Count, timeline.FrameStartsMs.Length);
+            var usableFrameCount = Math.Min(frames.Count, timeline.FrameStartsMs.Length);
             if (usableFrameCount == 0)
             {
                 breakBeforeNextValidPoint = true;
@@ -119,9 +170,9 @@ public sealed class MinimapRouteService : IMinimapRouteService
             {
                 var frameIndex = timeline.FindFrameIndexForMs(localMilliseconds);
                 frameIndex = Math.Clamp(frameIndex, 0, usableFrameCount - 1);
-                var metadata = messages[frameIndex];
+                var metadata = frames[frameIndex];
 
-                if (!IsValidCoordinate(metadata.LatitudeDeg, metadata.LongitudeDeg))
+                if (metadata == null || !IsValidCoordinate(metadata.LatitudeDeg, metadata.LongitudeDeg))
                 {
                     breakBeforeNextValidPoint = true;
                     continue;
@@ -149,13 +200,13 @@ public sealed class MinimapRouteService : IMinimapRouteService
                     BreakBefore = breakBeforeNextValidPoint || hasImplausibleJump
                 };
 
-                result.Points.Add(point);
+                points.Add(point);
                 previousPoint = point;
                 breakBeforeNextValidPoint = false;
             }
         }
 
-        return result;
+        return (points, isComplete);
     }
 
     private static IReadOnlyList<double> BuildSampleTimes(
@@ -251,11 +302,12 @@ public sealed class MinimapRouteService : IMinimapRouteService
         signature.Append('|');
         signature.Append(clip.StartDate.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture));
 
-        foreach (var front in clip.Segments
-                     .OrderBy(segment => segment.StartDate)
-                     .Select(segment => segment.CameraFront))
+        foreach (var segment in clip.Segments.OrderBy(segment => segment.StartDate))
         {
+            var front = segment.CameraFront;
             signature.Append('|');
+            signature.Append((segment.EndDate - segment.StartDate).Ticks.ToString(CultureInfo.InvariantCulture));
+            signature.Append(':');
             if (front == null || string.IsNullOrWhiteSpace(front.FilePath))
             {
                 signature.Append("<missing>");

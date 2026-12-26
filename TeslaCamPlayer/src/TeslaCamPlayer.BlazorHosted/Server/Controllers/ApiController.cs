@@ -1,9 +1,9 @@
 using Google.Protobuf;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Net.Http.Headers;
 using Newtonsoft.Json;
 using Serilog;
-using System.Text;
-using System.Web;
 using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Providers;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
@@ -20,6 +20,9 @@ public class ApiController : ControllerBase
 {
     private const int MaxExportIntervals = 20;
 
+    // About 2-4 s of video: large enough to keep a hard disk reading sequentially.
+    private const long MaxVideoResponseBytes = 2 * 1024 * 1024;
+
     private readonly IClipsService _clipsService;
     private readonly IRefreshProgressService _refreshProgressService;
     private readonly IExportService _exportService;
@@ -27,9 +30,10 @@ public class ApiController : ControllerBase
     private readonly ITeslaAuthService _teslaAuthService;
     private readonly IClipDecryptionService _clipDecryptionService;
     private readonly ISeiParserService _seiParser;
-    private readonly IMp4TimingService _mp4Timing;
     private readonly IMinimapRouteService _minimapRouteService;
     private readonly IUpdateCheckService _updateCheckService;
+    private readonly IEventVideoService _eventVideoService;
+    private readonly IMemoryCache _memoryCache;
 
     public ApiController(
         ISettingsProvider settingsProvider,
@@ -39,9 +43,10 @@ public class ApiController : ControllerBase
         ITeslaAuthService teslaAuthService,
         IClipDecryptionService clipDecryptionService,
         ISeiParserService seiParser,
-        IMp4TimingService mp4Timing,
         IMinimapRouteService minimapRouteService,
-        IUpdateCheckService updateCheckService)
+        IUpdateCheckService updateCheckService,
+        IEventVideoService eventVideoService,
+        IMemoryCache memoryCache)
     {
         _settingsProvider = settingsProvider;
         _clipsService = clipsService;
@@ -50,14 +55,22 @@ public class ApiController : ControllerBase
         _teslaAuthService = teslaAuthService;
         _clipDecryptionService = clipDecryptionService;
         _seiParser = seiParser;
-        _mp4Timing = mp4Timing;
         _minimapRouteService = minimapRouteService;
         _updateCheckService = updateCheckService;
+        _eventVideoService = eventVideoService;
+        _memoryCache = memoryCache;
     }
 
     [HttpGet]
     public async Task<Clip[]> GetClips(bool refreshCache = false)
         => await _clipsService.GetClipsAsync(refreshCache);
+
+    [HttpPost]
+    public async Task<IActionResult> StartRefresh()
+    {
+        await _clipsService.StartRefreshAsync();
+        return Accepted();
+    }
 
     [HttpGet]
     public async Task<ClipPagedResponse> GetClipsPaged(
@@ -65,16 +78,29 @@ public class ApiController : ControllerBase
         int take = 50,
         [FromQuery] ClipType[]? types = null,
         DateTime? fromDate = null,
-        DateTime? toDate = null)
-        => await _clipsService.GetClipsPagedAsync(skip, take, types, fromDate, toDate);
+        DateTime? toDate = null,
+        [FromQuery] EventKind[]? kinds = null)
+        => await _clipsService.GetClipsPagedAsync(skip, take, types, fromDate, toDate, kinds);
+
+    /// <summary>One event of the list by its folder, as the list shows it (not decrypted).</summary>
+    [HttpGet]
+    public async Task<IActionResult> GetClip(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !TryGetRootFullPath(out var rootFullPath) || !PathSafety.IsUnder(rootFullPath, path))
+            return BadRequest("Invalid path");
+
+        return await _clipsService.GetClipByDirectoryAsync(path) is { } clip
+            ? Ok(clip)
+            : NotFound("This event is not in the library.");
+    }
 
     [HttpGet]
-    public async Task<DateTime[]> GetAvailableDates([FromQuery] ClipType[]? types = null)
-        => await _clipsService.GetAvailableDatesAsync(types);
+    public async Task<DateTime[]> GetAvailableDates([FromQuery] ClipType[]? types = null, [FromQuery] EventKind[]? kinds = null)
+        => await _clipsService.GetAvailableDatesAsync(types, kinds);
 
     [HttpGet]
-    public async Task<int> GetClipIndexByDate(DateTime date, [FromQuery] ClipType[]? types = null)
-        => await _clipsService.GetClipIndexByDateAsync(date, types);
+    public async Task<int> GetClipIndexByDate(DateTime date, [FromQuery] ClipType[]? types = null, [FromQuery] EventKind[]? kinds = null)
+        => await _clipsService.GetClipIndexByDateAsync(date, types, kinds);
 
     [HttpGet]
     public RefreshStatus GetRefreshStatus()
@@ -128,7 +154,7 @@ public class ApiController : ControllerBase
         if (string.IsNullOrWhiteSpace(path))
             return BadRequest("Missing path");
 
-        var fullPath = Path.GetFullPath(HttpUtility.UrlDecode(path));
+        var fullPath = Path.GetFullPath(path);
         if (!TryGetRootFullPath(out var rootFullPath))
             return BadRequest("Clips root path is not configured.");
 
@@ -137,18 +163,21 @@ public class ApiController : ControllerBase
 
         try
         {
-            var clip = await _clipsService.PrepareEncryptedEventAsync(fullPath, cancellationToken);
+            var errors = new List<FekError>();
+            var clip = await _clipsService.PrepareEncryptedEventAsync(fullPath, cancellationToken, errors);
+            var problem = errors.Count == 0 ? null
+                : $"{errors.Count} video {(errors.Count == 1 ? "file" : "files")} of this event could not be decrypted: {errors[0].Message}";
             if (clip == null)
             {
                 return Ok(new PrepareEventResponse
                 {
                     Success = false,
                     ErrorCode = "DecryptFailed",
-                    ErrorMessage = "Could not decrypt this event's clips."
+                    ErrorMessage = problem ?? "This event has no videos."
                 });
             }
 
-            return Ok(new PrepareEventResponse { Success = true, Clip = clip });
+            return Ok(new PrepareEventResponse { Success = true, ErrorMessage = problem, Clip = clip });
         }
         catch (TeslaNotConnectedException ex)
         {
@@ -194,25 +223,30 @@ public class ApiController : ControllerBase
         if (string.IsNullOrEmpty(path))
             return BadRequest("Invalid path");
 
-        var fullPath = Path.GetFullPath(path);
+        // Without the separator, a linked event loses its link and not the files behind it
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!PathSafety.IsUnder(rootFullPath, fullPath))
             return BadRequest("Invalid path");
 
         try
         {
-            if (Directory.Exists(fullPath))
-            {
-                Directory.Delete(fullPath, true);
-                await _clipsService.RemoveEventAsync(fullPath);
-                Log.Information("Deleted event folder: {Path}", fullPath);
-                return Ok();
-            }
-            return NotFound("Directory not found");
+            // Only the folder of an event, never the clips folder itself or SavedClips with everything in it.
+            // The folder of a RecentClips drive is made up and does not exist.
+            if (await _clipsService.GetClipByDirectoryAsync(fullPath) is not { } clip || !Directory.Exists(fullPath))
+                return NotFound("There is no event in this folder that can be deleted.");
+
+            Directory.Delete(fullPath, true);
+            await _clipsService.RemoveEventAsync(fullPath);
+            _minimapRouteService.RemoveRoute(fullPath);
+            if (clip.IsEncrypted)
+                _clipDecryptionService.RemoveCachedEvent(fullPath);
+            Log.Information("Deleted event folder: {Path}", fullPath);
+            return Ok();
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Error deleting event folder {Path}", fullPath);
-            return StatusCode(500, "Error deleting directory");
+            return StatusCode(500, "The event could not be deleted. The clips folder may be read-only, or its files belong to another user.");
         }
     }
 
@@ -223,9 +257,9 @@ public class ApiController : ControllerBase
     // Serves the per-frame SEI telemetry of a clip as JSON so the browser HUD doesn't have to
     // re-download and parse the whole MP4. Same route shape as Video: /Api/SeiData/{escaped}.mp4
     [HttpGet("{path}.mp4")]
-    public async Task<IActionResult> SeiData(string path)
+    public async Task<IActionResult> SeiData(string path, CancellationToken cancellationToken)
     {
-        path = HttpUtility.UrlDecode(path) + ".mp4";
+        path = DecodeRouteValue(path) + ".mp4";
         path = Path.GetFullPath(path);
         if (!TryGetRootFullPath(out var rootFullPath))
             return BadRequest("Clips root path is not configured.");
@@ -234,26 +268,38 @@ public class ApiController : ControllerBase
         if (!PathSafety.IsUnder(rootFullPath, path) && !_clipDecryptionService.IsCachePath(path))
             return BadRequest("Invalid path");
 
-        if (!System.IO.File.Exists(path))
+        var file = new FileInfo(path);
+        if (!file.Exists)
             return NotFound();
 
-        var messages = _seiParser.ExtractSeiMessages(path);
-        var timeline = messages.Count > 0 ? await _mp4Timing.GetFrameTimelineAsync(path) : null;
+        // no-cache: the browser keeps its copy and only asks whether the file changed, which costs no read here.
+        var etag = $"\"sei2-{file.Length:x}-{file.LastWriteTimeUtc.Ticks:x}\"";
+        Response.Headers.CacheControl = "private,no-cache";
+        Response.Headers.ETag = etag;
+        if (Request.Headers.IfNoneMatch.Any(value =>
+                string.Equals(value, etag, StringComparison.Ordinal)))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        var (frames, timeline) = await _seiParser.ReadTelemetryAsync(path, cancellationToken);
 
         // Protobuf JSON (camelCase fields, enum value names, defaults included) — the exact
-        // shape sei-hud.js normalizeTelemetry already understands.
+        // shape sei-hud.js normalizeTelemetry already understands. ~1 MB, so no copy as a string.
         var formatter = new JsonFormatter(JsonFormatter.Settings.Default.WithFormatDefaultValues(true));
-        var sb = new StringBuilder();
-        sb.Append("{\"frameStartsMs\":");
-        sb.Append(timeline?.FrameStartsMs != null ? JsonConvert.SerializeObject(timeline.FrameStartsMs) : "null");
-        sb.Append(",\"frames\":[");
-        for (var i = 0; i < messages.Count; i++)
+        Response.ContentType = "application/json";
+        await using var writer = new StreamWriter(Response.BodyWriter.AsStream(leaveOpen: true));
+        writer.Write("{\"frameStartsMs\":");
+        writer.Write(JsonConvert.SerializeObject(timeline?.FrameStartsMs));
+        writer.Write(",\"frames\":[");
+        for (var i = 0; i < frames.Count; i++)
         {
-            if (i > 0) sb.Append(',');
-            sb.Append(formatter.Format(messages[i]));
+            if (i > 0) writer.Write(',');
+            if (frames[i] == null) writer.Write("null");
+            else formatter.Format(frames[i], writer);
         }
-        sb.Append("]}");
-        return Content(sb.ToString(), "application/json");
+        writer.Write("]}");
+        return new EmptyResult();
     }
 
     [HttpGet]
@@ -261,17 +307,102 @@ public class ApiController : ControllerBase
         string clipDirectoryPath,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(clipDirectoryPath))
-            return BadRequest("Missing clip directory path");
+        var (clip, error) = await ResolveEventAsync(clipDirectoryPath, cancellationToken);
+        return error ?? Ok(await _minimapRouteService.BuildRouteAsync(clip, cancellationToken));
+    }
+
+    /// <summary>How the event plays as one continuous stream per camera, see <see cref="EventVideo"/>.</summary>
+    [HttpGet]
+    public async Task<IActionResult> EventTimeline(string path, CancellationToken cancellationToken)
+    {
+        var (clip, error) = await ResolveEventAsync(path, cancellationToken);
+        if (error != null)
+            return error;
+
+        // Playback asks for the videos right after this; they need the same (possibly just decrypted) clip.
+        _memoryCache.Set(EventClipKey(path), clip, EventClipCacheOptions());
+        Response.Headers.CacheControl = "no-cache";
+        return Ok(_eventVideoService.BuildTimeline(clip));
+    }
+
+    /// <summary>All files of one camera of an event as a single seekable MP4.</summary>
+    [HttpGet]
+    [HttpHead]
+    public async Task<IActionResult> EventVideo(string path, string camera, CancellationToken cancellationToken)
+    {
+        if (!_memoryCache.TryGetValue(EventClipKey(path), out Clip clip) || HasLostDecryptedFiles(clip))
+        {
+            (clip, var error) = await ResolveEventAsync(path, cancellationToken);
+            if (error != null)
+                return error;
+
+            _memoryCache.Set(EventClipKey(path), clip, EventClipCacheOptions());
+        }
+
+        var video = await _eventVideoService.GetVideoAsync(clip, camera ?? "", cancellationToken);
+        if (video == null)
+            return NotFound();
+
+        // The event was deleted or moved while it is open. What is known about it stays cached: finding that out again
+        // for every retry costs more, and it plays on when the folder is back.
+        if (video.Parts.FirstOrDefault(part => part.FilePath != null) is { FilePath: { } firstFile } && !System.IO.File.Exists(firstFile))
+            return NotFound();
+
+        LimitOpenEndedRange();
+        // With a cacheable video Chrome asks its cache first, and that turns the open-ended ranges into ones
+        // with an end: too long, but no longer recognisable for LimitOpenEndedRange.
+        Response.Headers.CacheControl = "no-store";
+        return File(
+            new SegmentedFileStream(video.Parts),
+            "video/mp4",
+            video.LastModified,
+            EntityTagHeaderValue.Parse(video.ETag),
+            enableRangeProcessing: true);
+    }
+
+    // The clean-up of the decrypted files can take away those of an event that is still open: decrypt it again.
+    private bool HasLostDecryptedFiles(Clip clip)
+        => clip.Segments.SelectMany(segment => segment.VideoFiles)
+            .Any(file => file != null && _clipDecryptionService.IsCachePath(file.FilePath) && !System.IO.File.Exists(file.FilePath));
+
+    // Chrome and Firefox ask for "everything from here on" and stop reading once they have buffered enough,
+    // which keeps the connection busy. They open at most six per HTTP/1.1 host, so six cameras would block
+    // every other request (seeks, telemetry, map). Answering with a bounded part is valid HTTP: they ask for
+    // the next part when they need it, and the connection is free in between. WebKit is left alone, because
+    // it can take the end of such a part for the end of the video.
+    private void LimitOpenEndedRange()
+    {
+        var userAgent = Request.Headers.UserAgent.ToString();
+        if (!userAgent.Contains("Chrome/") && !userAgent.Contains("Firefox/"))
+            return;
+
+        var range = Request.GetTypedHeaders().Range;
+        if (range?.Unit == "bytes" && range.Ranges.Count == 1 && range.Ranges.First() is { From: { } from, To: null } &&
+            from <= long.MaxValue - MaxVideoResponseBytes)
+        {
+            Request.Headers.Range = new RangeHeaderValue(from, from + MaxVideoResponseBytes - 1).ToString();
+        }
+    }
+
+    private static string EventClipKey(string path) => $"event-clip:{path}";
+
+    private static MemoryCacheEntryOptions EventClipCacheOptions()
+        => new() { Size = 1, SlidingExpiration = TimeSpan.FromMinutes(20) };
+
+    /// <summary>Finds the event of a folder, decrypted when needed, after checking that the path may be read.</summary>
+    private async Task<(Clip Clip, IActionResult Error)> ResolveEventAsync(string path, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return (null, BadRequest("Missing clip directory path"));
 
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(HttpUtility.UrlDecode(clipDirectoryPath));
+            fullPath = Path.GetFullPath(path);
         }
         catch
         {
-            return BadRequest("Invalid path");
+            return (null, BadRequest("Invalid path"));
         }
 
         if (!TryGetRootFullPath(out var rootFullPath) ||
@@ -280,20 +411,18 @@ public class ApiController : ControllerBase
                 fullPath,
                 _clipDecryptionService.IsCachePath))
         {
-            return BadRequest("Invalid path");
+            return (null, BadRequest("Invalid path"));
         }
 
-        var clips = await _clipsService.GetClipsAsync();
-        var clip = clips.FirstOrDefault(candidate =>
-            PathsEqual(candidate.DirectoryPath, fullPath));
+        var clip = await _clipsService.GetClipByDirectoryAsync(fullPath);
         if (clip == null)
-            return NotFound();
+            return (null, NotFound());
 
         if (clip.IsEncrypted)
         {
             var prepared = await _clipsService.PrepareEncryptedEventAsync(fullPath, cancellationToken);
             if (prepared == null)
-                return NotFound();
+                return (null, NotFound());
 
             clip = new Clip(prepared.Type, prepared.Segments)
             {
@@ -303,35 +432,15 @@ public class ApiController : ControllerBase
             };
         }
 
-        var frontPathsAreAllowed = clip.Segments
-            .Select(segment => segment.CameraFront?.FilePath)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .All(path => MinimapRoutePathPolicy.IsAllowed(
+        var filesAreAllowed = clip.Segments
+            .SelectMany(segment => segment.VideoFiles)
+            .Select(file => file?.FilePath)
+            .Where(filePath => !string.IsNullOrWhiteSpace(filePath))
+            .All(filePath => MinimapRoutePathPolicy.IsAllowed(
                 rootFullPath,
-                path,
+                filePath,
                 _clipDecryptionService.IsCachePath));
-        if (!frontPathsAreAllowed)
-            return BadRequest("Invalid front camera path");
-
-        return Ok(await _minimapRouteService.BuildRouteAsync(clip, cancellationToken));
-    }
-
-    private static bool PathsEqual(string firstPath, string secondPath)
-    {
-        if (string.IsNullOrWhiteSpace(firstPath) || string.IsNullOrWhiteSpace(secondPath))
-            return false;
-
-        try
-        {
-            return string.Equals(
-                Path.GetFullPath(firstPath),
-                Path.GetFullPath(secondPath),
-                StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
+        return filesAreAllowed ? (clip, null) : (null, BadRequest("Invalid camera file path"));
     }
 
     [HttpGet]
@@ -356,10 +465,12 @@ public class ApiController : ControllerBase
     public IActionResult Thumbnail(string path)
         => ServeFile(path, ".png", "image/png");
 
+    // ASP.NET has decoded a route value already, all but the slashes. Decoding it again would turn "a+b" into "a b".
+    private static string DecodeRouteValue(string path) => path.Replace("%2F", "/", StringComparison.OrdinalIgnoreCase);
+
     private IActionResult ServeFile(string path, string extension, string contentType, bool enableRangeProcessing = false)
     {
-        path = HttpUtility.UrlDecode(path);
-        path += extension;
+        path = DecodeRouteValue(path) + extension;
 
         path = Path.GetFullPath(path);
         if (!TryGetRootFullPath(out var rootFullPath))
@@ -378,7 +489,6 @@ public class ApiController : ControllerBase
     [HttpGet]
     public IActionResult ExportFile(string path)
     {
-        path = System.Web.HttpUtility.UrlDecode(path);
         if (string.IsNullOrWhiteSpace(path)) return BadRequest();
         path = Path.GetFullPath(path);
         var exportsRoot = Path.GetFullPath(_settingsProvider.Settings.ExportRootPath);

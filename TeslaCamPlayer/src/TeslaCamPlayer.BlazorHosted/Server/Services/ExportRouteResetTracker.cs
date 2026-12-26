@@ -1,16 +1,8 @@
-using TeslaCamPlayer.BlazorHosted.Shared.Models;
-
 namespace TeslaCamPlayer.BlazorHosted.Server.Services;
 
 public sealed class ExportRouteResetTracker
 {
-    private readonly double _frameRate;
     private int? _intervalIndex;
-
-    public ExportRouteResetTracker(double frameRate)
-    {
-        _frameRate = frameRate > 0 ? frameRate : 30d;
-    }
 
     public double ElapsedSeconds { get; private set; }
 
@@ -33,6 +25,6 @@ public sealed class ExportRouteResetTracker
 
     public void Advance(double durationSeconds)
     {
-        ElapsedSeconds += ExportTiming.ChunkOutputSeconds(durationSeconds, _frameRate);
+        ElapsedSeconds += durationSeconds;
     }
 }

@@ -1,163 +1,112 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.JSInterop;
+using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
 namespace TeslaCamPlayer.BlazorHosted.Client.Components;
 
+/// <summary>
+/// The videos themselves are driven by event-player.js: keeping six of them in step takes decisions every
+/// frame, which cannot wait for a round trip through .NET. This side sends commands and shows the state.
+/// </summary>
 public partial class ClipViewer
 {
+    private readonly TaskCompletionSource<IJSObjectReference> _player = new();
     private double _playbackSpeed = 1.0;
+    private MudBlazor.MudMenu _speedMenu;
 
-    private async Task SetPlaybackSpeedAsync(double speed)
+    private async Task CreatePlayerAsync()
     {
-        _playbackSpeed = speed;
-        await ApplyPlaybackSpeedAsync();
-    }
-
-    private Task ApplyPlaybackSpeedAsync()
-        => ExecuteOnPlayers(async player => await player.SetPlaybackRateAsync(_playbackSpeed));
-
-    private Task TogglePlayingAsync(bool? play = null)
-    {
-        play ??= !_isPlaying;
-        _isPlaying = play.Value;
-        return ExecuteOnPlayers(async player => await (play.Value ? player.PlayAsync() : player.PauseAsync()));
-    }
-
-    private Task PlayPauseClicked()
-        => TogglePlayingAsync();
-
-    private Task SkipBackwardTenSeconds()
-        => SkipBySecondsAsync(-10);
-
-    private Task SkipForwardTenSeconds()
-        => SkipBySecondsAsync(10);
-
-    private async Task SkipBySecondsAsync(double offsetSeconds)
-    {
-        if (_clip == null)
+        try
         {
-            return;
+            var module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/dashcam/event-player.js?v=0.7.1");
+            _player.TrySetResult(await module.InvokeAsync<IJSObjectReference>("createEventPlayer", _gridElement, _objRef));
         }
-
-        var targetTimelineSeconds = Math.Clamp(TimelineValue + offsetSeconds, 0, _timelineMaxSeconds);
-        await SeekToTimelineSecondsAsync(targetTimelineSeconds);
-    }
-
-    private async Task SeekToTimelineSecondsAsync(double targetTimelineSeconds)
-    {
-        if (_clip == null)
+        catch (Exception ex)
         {
-            return;
-        }
-
-        targetTimelineSeconds = Math.Clamp(targetTimelineSeconds, 0, _timelineMaxSeconds);
-        var scrubToDate = _clip.StartDate.AddSeconds(targetTimelineSeconds);
-        var segment = _clip.SegmentAtDate(scrubToDate)
-            ?? _clip.Segments.Where(s => s.StartDate > scrubToDate).MinBy(s => s.StartDate);
-
-        if (segment == null)
-        {
-            return;
-        }
-
-        var wasPlaying = _isPlaying;
-        if (wasPlaying)
-        {
-            await TogglePlayingAsync(false);
-        }
-
-        if (segment != _currentSegment)
-        {
-            _currentSegment = segment;
-            if (!await SetCurrentSegmentVideosAsync())
-            {
-                if (wasPlaying)
-                {
-                    await TogglePlayingAsync(true);
-                }
-
-                return;
-            }
-        }
-
-        var secondsIntoSegment = (scrubToDate - segment.StartDate).TotalSeconds;
-        _minimapDiscontinuityPending = true;
-        await ExecuteOnPlayers(async player => await player.SetTimeAsync(secondsIntoSegment));
-
-        TimelineValue = targetTimelineSeconds;
-
-        if (wasPlaying)
-        {
-            await TogglePlayingAsync(true);
+            Console.WriteLine($"Player initialization failed: {ex.Message}");
+            _player.TrySetResult(null);
         }
     }
 
-    private async Task VideoEnded()
+    private async Task CallPlayerAsync(string method, params object[] arguments)
     {
-        if (_currentSegment == _clip.Segments.Last())
-        {
-            return;
-        }
-
-        await TogglePlayingAsync(false);
-
-        var nextSegment = _clip.Segments
-            .OrderBy(s => s.StartDate)
-            .SkipWhile(s => s != _currentSegment)
-            .Skip(1)
-            .FirstOrDefault()
-            ?? _clip.Segments.FirstOrDefault();
-
-        if (nextSegment == null)
-        {
-            await TogglePlayingAsync(false);
-            return;
-        }
-
-        _currentSegment = nextSegment;
-        await SetCurrentSegmentVideosAsync();
-        await AwaitUiUpdate();
-        await TogglePlayingAsync(true);
-    }
-
-    private async Task ActiveVideoTimeUpdate()
-    {
-        if (_currentSegment == null || _isScrubbing)
-        {
-            return;
-        }
-
-        var player = GetActiveTimeSourcePlayer();
+        var player = await _player.Task;
         if (player == null)
         {
             return;
         }
 
-        var seconds = await player.GetTimeAsync();
-        var currentTime = _currentSegment.StartDate.AddSeconds(seconds);
-        var secondsSinceClipStart = (currentTime - _clip.StartDate).TotalSeconds;
-
-        TimelineValue = secondsSinceClipStart;
-
-        // Update SEI HUD with current frame data
-        _ = UpdateHudWithCurrentFrameAsync(seconds);
+        try
+        {
+            await player.InvokeVoidAsync(method, arguments);
+        }
+        catch (JSException ex)
+        {
+            Console.WriteLine($"Player call {method} failed: {ex.Message}");
+        }
     }
 
-    private VideoPlayer GetActiveTimeSourcePlayer()
+    /// <summary>Called by the player about five times a second, and right away when something changes.</summary>
+    [JSInvokable]
+    public void OnPlayerState(double clipSeconds, double segmentStartSeconds, bool isPlaying, bool isBuffering)
     {
-        foreach (var tile in TimeSourcePriority)
+        if (_clip == null)
         {
-            if (_tileLookup.TryGetValue(tile, out var definition))
-            {
-                var player = definition.Player;
-                if (!string.IsNullOrWhiteSpace(player?.Src))
-                {
-                    return player;
-                }
-            }
+            return;
         }
 
-        return null;
+        _isBuffering = isBuffering;
+        _currentSegment = _clip.Segments.MinBy(s =>
+            Math.Abs((s.StartDate - _clip.StartDate).TotalSeconds - segmentStartSeconds)) ?? _currentSegment;
+
+        // While the user drags the slider, the slider leads and the player follows.
+        if (!_isScrubbing)
+        {
+            _isPlaying = isPlaying;
+            _timelineValue = Math.Clamp(clipSeconds, 0, _timelineMaxSeconds);
+        }
+
+        StateHasChanged();
+    }
+
+    private Task SetPlaybackSpeedAsync(double speed)
+    {
+        // Not AutoClose: on a touch screen that closes the menu before the click, which then hits the video below
+        _speedMenu?.CloseMenu();
+        _playbackSpeed = speed;
+        return CallPlayerAsync("setRate", speed);
+    }
+
+    private Task SetPlayingAsync(bool play)
+    {
+        _isPlaying = play;
+        return CallPlayerAsync(play ? "play" : "pause");
+    }
+
+    private Task PlayPauseClicked()
+        => SetPlayingAsync(!_isPlaying);
+
+    private Task SkipBackwardTenSeconds()
+        => SeekAsync(_timelineValue - 10);
+
+    private Task SkipForwardTenSeconds()
+        => SeekAsync(_timelineValue + 10);
+
+    private Task SeekAsync(double timelineSeconds)
+    {
+        _timelineValue = Math.Clamp(timelineSeconds, 0, _timelineMaxSeconds);
+        return CallPlayerAsync("seek", _timelineValue);
+    }
+
+    /// <summary>Only cameras that can be seen are loaded and played, so fullscreen costs one stream instead of six.</summary>
+    private Task UpdateVisibleCamerasAsync(Tile? onlyTile = null)
+    {
+        var visible = _tiles
+            .Where(t => onlyTile.HasValue ? t.Tile == onlyTile : t.IsEnabled(CameraFilter))
+            .Select(t => t.DataCamera)
+            .ToArray();
+        return CallPlayerAsync("setVisible", new object[] { visible });
     }
 }

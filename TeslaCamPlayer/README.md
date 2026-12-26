@@ -54,34 +54,7 @@ Run `TeslaCamPlayer.BlazorHosted.Server.exe` and navigate to `http://localhost:5
 
 ## Docker
 
-```
-docker run \
-	-e ClipsRootPath=/TeslaCam \
-	-v D:\\TeslaCam\\:/TeslaCam \
-	-p 80:80 \
-	teslacam
-```
-
-### Environment variables
-
-These values are startup defaults. The WebUI settings dialog can override app-level settings later, and saved overrides are used until reset in the WebUI.
-
-| Variable | Example | Description |
-| --- | --- | --- |
-| ClipsRootPath | /TeslaCam | The path to the root of the clips mount in the container. This is set by default, you do not need to change it if you mount the volume to this path. |
-| EXPORT_RETENTION_HOURS | 24 | Hours to keep exported clips before cleanup runs. Set to `0` to disable automatic deletion entirely (service logs the status during startup). |
-
-### Volumes
-
-| Volume    | Description                                                                                                                                          |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| /TeslaCam | Should contain the event folders with the camera files (eg. RecentClips, SavedClips, SentryClips) Mounts to the `ClipsRootPath` environment variable |
-
-### Ports
-
-| Port | Description                 |
-| ---- | --------------------------- |
-| 80   | The HTTP web interface port |
+Image, `docker run`, compose file and all settings are described in the [main README](../README.md#usage). To build the image yourself, use the `Dockerfile` in the root folder of the repository. The one in `src` is not the released image: it listens on port 8080 and cannot export the HUD or the map.
 
 # Legal
 

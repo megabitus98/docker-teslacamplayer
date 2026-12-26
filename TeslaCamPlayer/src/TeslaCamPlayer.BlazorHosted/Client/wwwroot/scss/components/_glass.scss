@@ -14,9 +14,9 @@
         -webkit-backdrop-filter: blur(var(--tcp-glass-blur, 8px));
     }
 
+    // No blur: nothing is ever behind the controls, and an element with a backdrop-filter confines the overlay
+    // that closes the speed menu to itself.
     .viewer .controls {
         background-color: color-mix(in srgb, var(--mud-palette-surface) 65%, transparent);
-        backdrop-filter: blur(var(--tcp-glass-blur, 8px));
-        -webkit-backdrop-filter: blur(var(--tcp-glass-blur, 8px));
     }
 }

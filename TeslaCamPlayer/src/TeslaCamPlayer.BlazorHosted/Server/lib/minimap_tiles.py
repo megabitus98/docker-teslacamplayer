@@ -206,18 +206,18 @@ def preflight_route_tiles(
             f"TileJSON preflight failed ({type(error).__name__})",
         )
 
-    os.makedirs(cache_directory, exist_ok=True)
     started = time.monotonic()
-    def load_tile(tile: TileKey) -> tuple[TileKey, bytes]:
+    def load_tile(tile: TileKey) -> list[RoadFeature]:
         path = os.path.join(
             cache_directory,
             f"{tile.zoom}_{tile.x}_{tile.y}.pbf",
         )
-        if os.path.isfile(path):
-            if os.path.getsize(path) > MAX_TILE_BYTES:
-                raise ValueError("cached tile exceeds size limit")
-            with open(path, "rb") as tile_file:
-                return tile, tile_file.read()
+        try:
+            if 0 < os.path.getsize(path) <= MAX_TILE_BYTES:
+                with open(path, "rb") as tile_file:
+                    return decode_transportation_tile(tile_file.read(), tile)
+        except Exception:
+            pass  # not cached yet, or cut off by a full disk or a killed export
 
         url = (
             template.replace("{z}", str(tile.zoom))
@@ -232,9 +232,9 @@ def preflight_route_tiles(
                     content = content.encode("latin1")
                 if len(content) > MAX_TILE_BYTES:
                     raise ValueError("tile response exceeds size limit")
-                with open(path, "wb") as tile_file:
-                    tile_file.write(content)
-                return tile, content
+                tile_features = decode_transportation_tile(content, tile)
+                _store_tile(path, content)
+                return tile_features
             except Exception as error:
                 last_error = error
         raise last_error or OSError("tile request failed")
@@ -245,8 +245,7 @@ def preflight_route_tiles(
     loaded_count = 0
     try:
         for future in as_completed(futures):
-            tile, content = future.result()
-            features.extend(decode_transportation_tile(content, tile))
+            features.extend(future.result())
             loaded_count += 1
             if len(features) > MAX_ROAD_FEATURES:
                 raise ValueError("decoded road feature limit exceeded")
@@ -270,6 +269,21 @@ def preflight_route_tiles(
         len(tiles),
         f"Loaded {len(tiles)} vector tiles in {elapsed_ms} ms",
     )
+
+
+def _store_tile(path: str, content: bytes) -> None:
+    """Best effort: the export goes on without it, and no reader ever sees half a tile."""
+    temporary = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(temporary, "wb") as tile_file:
+            tile_file.write(content)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
 
 
 def _load_url(url: str, timeout: float, maximum_bytes: int) -> bytes:

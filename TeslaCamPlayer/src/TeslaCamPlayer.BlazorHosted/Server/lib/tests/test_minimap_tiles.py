@@ -1,3 +1,5 @@
+import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -107,6 +109,37 @@ class MinimapTileTests(unittest.TestCase):
         self.assertIn("TileJSON", result.reason)
         self.assertNotIn("44.411", result.reason)
 
+    def test_damaged_cached_tiles_are_loaded_again(self):
+        # What a full disk or a killed export left behind.
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first = preflight_route_tiles(ROUTE, cache_dir, loader=_load_test_tile)
+            self.assertTrue(first.available)
+            tiles = {name: _read(cache_dir, name) for name in os.listdir(cache_dir)}
+            self.assertEqual(9, len(tiles))
+            cut, empty = sorted(tiles)[:2]
+            for name, content in ((cut, tiles[cut][:40]), (empty, b"")):
+                with open(os.path.join(cache_dir, name), "wb") as tile_file:
+                    tile_file.write(content)
+
+            second = preflight_route_tiles(ROUTE, cache_dir, loader=_load_test_tile)
+
+            self.assertTrue(second.available, second.reason)
+            self.assertEqual(len(first.features), len(second.features))
+            self.assertEqual(tiles, {name: _read(cache_dir, name) for name in os.listdir(cache_dir)})
+
+    def test_cache_that_cannot_be_written_costs_neither_the_map_nor_a_half_tile(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with mock.patch("minimap_tiles.os.replace", side_effect=OSError(28, "No space left on device")):
+                result = preflight_route_tiles(ROUTE, cache_dir, loader=_load_test_tile)
+
+            self.assertTrue(result.available, result.reason)
+            self.assertEqual([], os.listdir(cache_dir))
+
+            not_a_directory = os.path.join(cache_dir, "file")
+            open(not_a_directory, "wb").close()
+            result = preflight_route_tiles(ROUTE, not_a_directory, loader=_load_test_tile)
+            self.assertTrue(result.available, result.reason)
+
     def test_oversized_route_falls_back_before_network_work(self):
         network_calls = 0
 
@@ -150,6 +183,33 @@ class MinimapTileTests(unittest.TestCase):
                 )
 
         self.assertEqual([MAX_TILEJSON_BYTES + 1], response.read_sizes)
+
+
+ROUTE = [{"latitude": 44.4, "longitude": 26.1}]
+TEST_TILE = mapbox_vector_tile.encode(
+    [
+        {
+            "name": "transportation",
+            "features": [
+                {
+                    "geometry": "LINESTRING(100 100, 3900 3900)",
+                    "properties": {"class": "primary"},
+                }
+            ],
+        }
+    ]
+)
+
+
+def _load_test_tile(url, _timeout, _maximum_bytes):
+    if url.endswith("planet"):
+        return json.dumps({"tiles": ["https://tiles.test/{z}/{x}/{y}.pbf"]})
+    return TEST_TILE
+
+
+def _read(directory, name):
+    with open(os.path.join(directory, name), "rb") as tile_file:
+        return tile_file.read()
 
 
 class _FakeResponse:

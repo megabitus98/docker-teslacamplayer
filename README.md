@@ -42,18 +42,30 @@ This project leverages a modern technology stack to provide an efficient and sca
 - **Docker**: Containerization platform enabling consistent deployment across different environments
 - **s6-overlay**: Process supervision and management for containerized applications
 - **Ubuntu**: Base Linux distribution for the container runtime
-- **Multi-architecture Support**: Images built for x86-64, ARM64, and ARMHF architectures
+- **Multi-architecture Support**: Images built for x86-64 and ARM64
 
 ### Key Features
 - Real-time video playback with timeline navigation
 - Camera and event filtering capabilities
 - Export functionality with retention policies
 - Responsive design for various screen sizes
-- Secure authentication and authorization mechanisms
+- No login: see [Who can open it](#who-can-open-it)
 
 ## Application Setup
 
 The WebUI can be found at `http://your-ip:5000`, this app is a modified fork of [Rene-Sackers/TeslaCamPlayer](https://github.com/Rene-Sackers/TeslaCamPlayer) with an updated UI, delete button and some other tweaks.
+
+New clips appear in the list after you press the refresh button.
+
+### Who can open it
+
+There is no login, so use it in your home network only. Everyone who can open the page can watch and export all footage with the places where it was recorded, delete events and change the settings. `ENABLE_DELETE=false` removes the delete button, but it can be switched on again in the settings. Do not forward its port to the internet. To use it on the road, connect through a VPN or put it behind a reverse proxy that asks for a login.
+
+A reverse proxy must pass addresses on unchanged, or thumbnails, the HUD and the position on the map are missing: in nginx write `proxy_pass http://your-ip:5000;` without a slash at the end, in Apache use `AllowEncodedSlashes NoDecode` together with `ProxyPass / http://your-ip:5000/ nocanon`.
+
+### Known limit
+
+In the hour in which daylight saving time ends, the minutes of an event can play in the wrong order, because the file names hold only the local time, which then runs twice.
 
 ## Portable Distribution Builds
 
@@ -71,7 +83,7 @@ Creates `dist/TeslaCamPlayer-Windows-x64.zip` containing:
 - Setup and run scripts
 - Sample configuration
 
-**Requirements:** FFmpeg 6.1+, Python 3.8+, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.txt` in the ZIP for details)
+**Requirements:** FFmpeg 6.1+, Python 3.9 to 3.14, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.txt` in the ZIP for details)
 
 ### Linux Portable Build
 
@@ -86,7 +98,7 @@ Creates `dist/TeslaCamPlayer-Linux-x64.tar.gz` containing:
 - Setup and run scripts
 - Sample configuration
 
-**Requirements:** ffmpeg 6.1+, python3, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.md` in the archive for details)
+**Requirements:** ffmpeg 6.1+ (Ubuntu 24.04, Debian 13 or later), python3, Pillow, and `mapbox-vector-tile==2.2.0` (see `README.md` in the archive for details)
 
 ### Map data attribution
 
@@ -98,11 +110,11 @@ contributors; see the [OpenStreetMap copyright and license page](https://www.ope
 
 ```bash
 docker build -t teslacamplayer .
-# Or use docker compose
-docker compose up
+# Or use docker compose: copy .env.example to .env and set TESLACAM_PATH to your TeslaCam folder first
+docker compose up # the page is then at port 5500
 ```
 
-See `DISTRIBUTION-README.md` in each portable archive for complete setup instructions and troubleshooting.
+See `README.md` (on Windows `README.txt`) in each portable archive for complete setup instructions and troubleshooting.
 
 ## Usage
 
@@ -132,6 +144,7 @@ services:
     volumes:
       - path_to_appdata:/config
       - path_to_teslacam:/media
+      - path_to_exports:/export
     ports:
       - 5000:5000
     restart: unless-stopped
@@ -145,6 +158,7 @@ docker run -d \
   -e PUID=1000 \
   -e PGID=1000 \
   -e TZ=Etc/UTC \
+  -e ENABLE_DELETE=false \
   -p 5000:5000 \
   -v path_to_appdata:/config \
   -v path_to_teslacam:/media \
@@ -159,7 +173,7 @@ Exports dropped into `EXPORT_ROOT_PATH` are trimmed every hour based on `EXPORT_
 ## Hardware-accelerated export
 
 Exports use GPU encoding automatically when a working encoder is found
-(probed once at startup, in this order): Apple VideoToolbox, NVIDIA NVENC,
+(probed once, at the first export, in this order): Apple VideoToolbox, NVIDIA NVENC,
 Intel QuickSync, VAAPI. Software (libx264) is the fallback and the retry
 path — if a hardware encode fails mid-export, the export is retried once
 on CPU.
@@ -175,7 +189,7 @@ Set `EXPORT_HWACCEL=off` to force pure CPU encoding.
 
 ## WebUI settings
 
-App-level environment variables are now bootstrap defaults. The WebUI prompts for settings on first run or when the clips path is invalid, and the settings button in the top bar lets you edit them later. Saved WebUI values are stored under `/config/teslacamplayer.settings.json` and take precedence over Docker environment variables until you reset that setting in the WebUI.
+App-level environment variables are now bootstrap defaults. The WebUI prompts for settings when the clips path is missing or invalid, and the settings button in the top bar lets you edit them later. Saved WebUI values are stored under `/config/teslacamplayer.settings.json` and take precedence over Docker environment variables until you reset that setting in the WebUI.
 
 Configurable app settings include `ClipsRootPath`, `CACHE_DATABASE_PATH`, `ENABLE_DELETE`, `SPEED_UNIT`, `TIME_FORMAT`, `DATE_FORMAT`, `UI_BLUR_PX`, `UPDATE_CHECK`, `EXPORT_ROOT_PATH`, `EXPORT_RETENTION_HOURS`, `EXPORT_HWACCEL`, and the `INDEXING_*` tuning values.
 
@@ -268,6 +282,7 @@ To configure the container, pass variables at runtime using the format `<externa
 | `-e PUID=1000` | UID for permissions - see below for explanation |
 | `-e PGID=1000` | GID for permissions - see below for explanation |
 | `-e TZ=Etc/UTC` | Specify a timezone to use, see this [list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List). |
+| `-e ENABLE_DELETE=false` | Removes the delete button from the WebUI. Without it (`true`), events can be deleted from your TeslaCam folder. |
 | `-v /config` | Appdata Path |
 | `-v /media` | Path to your 'TeslaCAM' folder |
 
@@ -302,7 +317,7 @@ Instructions for updating containers:
 
 ### Via Docker Run
 
-* Update the image: `docker pull ghcr.io/megabitus98/teslacamplayer:latest`
+* Update the image: `docker pull docker.io/megabitus/teslacamplayer:latest`
 * Stop the running container: `docker stop teslacamplayer`
 * Delete the container: `docker rm teslacamplayer`
 * Recreate a new container with the same docker run parameters as instructed above (if mapped correctly to a host folder, your `/config` folder and settings will be preserved)

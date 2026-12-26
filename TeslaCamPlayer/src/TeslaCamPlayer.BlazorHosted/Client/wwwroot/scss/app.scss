@@ -41,6 +41,7 @@ body {
 
 .events-list {
     overflow-y: auto;
+    min-height: 264px; /* three rows, also on a phone held sideways: then the whole drawer scrolls */
 
     /* Rows are fixed-height for the virtualizer (margin must stay 0), so the gap
        between hover/active highlights comes from transparent borders the
@@ -124,6 +125,29 @@ body {
 
     .mud-picker-datepicker-toolbar {
         display: none;
+    }
+}
+
+/* Above the overlay that closes it, see .controls .mud-overlay */
+.speed-menu {
+    z-index: 1304 !important;
+}
+
+/* There is no room beside the menu on a phone: MudBlazor would place the filter left of the screen. */
+@media (max-width: 599px) {
+    .event-filter.mud-popover-open {
+        left: 8px !important;
+    }
+}
+
+/* In a low window the filter would end below the screen, and the speed menu begin above it */
+@media (max-height: 629px) {
+    .event-filter.mud-popover-open,
+    .speed-menu.mud-popover-open {
+        position: fixed;
+        top: 0 !important;
+        max-height: 100vh;
+        overflow-y: auto;
     }
 }
 

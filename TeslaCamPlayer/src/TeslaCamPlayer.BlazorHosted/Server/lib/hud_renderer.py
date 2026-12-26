@@ -9,6 +9,8 @@ import sys
 import argparse
 import math
 import os
+import unicodedata
+from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont
 
 # HUD Constants
@@ -46,6 +48,10 @@ LOCATION_PADDING = 8
 LOCATION_MARGIN_X = 10
 LOCATION_MARGIN_Y = 10
 
+# DejaVu draws Chinese, Japanese and Korean street names as empty boxes. This one also has Latin letters and
+# digits, because Pillow draws a text with one font.
+CJK_FONT = '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc'
+
 def parse_args():
     parser = argparse.ArgumentParser(description='Render HUD overlay from SEI telemetry')
     parser.add_argument('--sei-json', required=True, help='Path to SEI messages JSON file')
@@ -53,8 +59,7 @@ def parse_args():
     parser.add_argument('--height', type=int, default=1080, help='Output height')
     parser.add_argument('--framerate', type=float, default=30.0, help='Frame rate')
     parser.add_argument('--use-mph', action='store_true', help='Use MPH instead of km/h')
-    parser.add_argument('--output-dir', help='Output directory for PNG frames (if not using pipe)')
-    parser.add_argument('--pipe', action='store_true', help='Output raw RGBA to stdout')
+    parser.add_argument('--output-dir', help='Export job directory; the map tile cache is kept next to it')
     parser.add_argument('--location-text', help='Street and city text (e.g., "Main St, San Francisco")')
     parser.add_argument('--fallback-lat', type=float, help='Fallback GPS latitude from event.json')
     parser.add_argument('--fallback-lon', type=float, help='Fallback GPS longitude from event.json')
@@ -76,7 +81,12 @@ def load_sei_messages(json_path):
         messages = json.load(f)
     return messages
 
-def load_font(size):
+@lru_cache(maxsize=None)
+def needs_cjk_font(text):
+    return any(unicodedata.east_asian_width(character) in 'WF' for character in text or '')
+
+@lru_cache(maxsize=None)
+def load_font(size, cjk=False):
     """Try to load a TrueType font, fall back to default if not available"""
     font_paths = [
         '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
@@ -84,6 +94,8 @@ def load_font(size):
         '/System/Library/Fonts/Helvetica.ttc',
         '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf'
     ]
+    if cjk:
+        font_paths.insert(0, CJK_FONT)
 
     for font_path in font_paths:
         try:
@@ -239,6 +251,19 @@ def draw_rounded_rectangle(draw, xy, radius, fill=None, outline=None, width=1):
 def draw_chip_background(draw, box, radius=CHIP_RADIUS, fill=None, outline=None, outline_width=1):
     draw_rounded_rectangle(draw, box, radius, fill=fill, outline=outline, width=outline_width)
 
+_drawn_chips = {}
+
+def draw_chip_once(draw, box, draw_chip, *look):
+    """Draw a chip inside the still blank box, or paste the copy kept from when it last had this look."""
+    chip = _drawn_chips.get((draw_chip, look))
+    if chip is not None:
+        draw._image.paste(chip, box)
+        return
+    draw_chip(draw, *look)
+    if len(_drawn_chips) >= 1024:  # the steering angle rarely repeats, so this would grow forever
+        _drawn_chips.clear()
+    _drawn_chips[(draw_chip, look)] = draw._image.crop(box)
+
 def draw_blinker_chip(draw, x, y, active, direction='left', pulse=1.0):
     box = [x, y, x + CHIP_SIZE, y + CHIP_SIZE]
     pulse = clamp(pulse, 0.0, 1.0)
@@ -368,8 +393,11 @@ def draw_pedal_chip(draw, x, y, value, color, icon_kind, font_small):
     else:
         draw_throttle_icon(draw, icon_center, icon_size, icon_color)
 
+def speed_block_box(x, y):
+    return [x - SPEED_BLOCK_HALF_W, y - SPEED_BLOCK_HALF_H, x + SPEED_BLOCK_HALF_W, y + SPEED_BLOCK_HALF_H]
+
 def draw_speed_block(draw, x, y, speed, unit, font_large, font_small):
-    speed_box = [x - SPEED_BLOCK_HALF_W, y - SPEED_BLOCK_HALF_H, x + SPEED_BLOCK_HALF_W, y + SPEED_BLOCK_HALF_H]
+    speed_box = speed_block_box(x, y)
     draw_chip_background(draw, speed_box, radius=22, fill=(18, 20, 24, 185), outline=HUD_BORDER_COLOR, outline_width=2)
 
     speed_text = f"{int(speed)}"
@@ -385,7 +413,6 @@ def draw_speed_block(draw, x, y, speed, unit, font_large, font_small):
     unit_y = speed_box[3] - unit_h - 4
     unit_y = max(unit_y, speed_y + text_h + 4)  # ensure no overlap
     draw.text((x - unit_w // 2, unit_y), unit, fill=(210, 210, 210, 210), font=font_small)
-    return speed_box
 
 def draw_gear_chip(draw, x, y, gear, font):
     box = [x, y, x + CHIP_SIZE, y + CHIP_SIZE]
@@ -547,10 +574,10 @@ def draw_location_overlay(draw, width, height, location_text, latitude, longitud
     text_y = box_y + LOCATION_PADDING
     draw.text((text_x, text_y), full_text, fill=LOCATION_TEXT_COLOR, font=font)
 
-def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_location_overlay=False, location_text=None, fallback_lat=None, fallback_lon=None, enable_sei_hud=True):
-    """Create a single HUD frame"""
-    # Create transparent image
-    img = Image.new('RGBA', (width, height), (0, 0, 0, 0))
+def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_location_overlay=False, location_text=None, fallback_lat=None, fallback_lon=None, enable_sei_hud=True, img=None):
+    """Create a single HUD frame, on the given blank image if there is one"""
+    if img is None:
+        img = Image.new('RGBA', (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     if state:
@@ -558,7 +585,7 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
 
     # Load fonts
     font_large = load_font(34)
-    font_location = load_font(24)  # Match timestamp font size
+    font_location = load_font(LOCATION_FONT_SIZE, needs_cjk_font(location_text))  # Match timestamp font size
     font_medium = load_font(20)
     font_small = load_font(11)
 
@@ -590,14 +617,8 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
 
     gear = telemetry.get('gearState') or telemetry.get('gear_state') or telemetry.get('gear')
     brake = pick_bool(telemetry, ['brakeApplied', 'brake_applied'], False)
-    # throttlePct comes pre-normalized to 0-100 by HudRendererService — use it as-is;
-    # re-applying the 0-1 heuristic would inflate genuinely low values (e.g. 1% -> 100%).
-    throttle_raw = pick_number(telemetry, ['throttlePct'], None)
-    if throttle_raw is None:
-        throttle_raw = pick_number(telemetry, ['acceleratorPedalPosition', 'accelerator_pedal_position'], 0) or 0
-        if throttle_raw <= 1.2:  # some payloads report 0-1 range; same threshold as sei-hud.js/HudRendererService
-            throttle_raw *= 100
-    throttle = clamp(throttle_raw / 100.0, 0.0, 1.0)
+    throttle_pct = pick_number(telemetry, ['throttlePct', 'acceleratorPedalPosition', 'accelerator_pedal_position'], 0) or 0
+    throttle = clamp(throttle_pct / 100.0, 0.0, 1.0)
     steering_angle = pick_number(telemetry, ['steeringWheelAngle', 'steering_wheel_angle'], 0) or 0
     left_blinker = pick_bool(telemetry, ['leftBlinkerOn', 'blinker_on_left'], False)
     right_blinker = pick_bool(telemetry, ['rightBlinkerOn', 'blinker_on_right'], False)
@@ -612,7 +633,11 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
     speed_y = hud_y + HUD_HEIGHT // 2
     # Bottom flush with the chip row: the taller speed block takes its extra height upward,
     # keeping clearance from the video content that starts just below the HUD strip.
-    speed_box = draw_speed_block(draw, speed_x, speed_y - 4, speed, unit, font_large, font_small)
+    speed_box = speed_block_box(speed_x, speed_y - 4)
+    draw_chip_once(
+        draw,
+        (speed_box[0], hud_y, speed_box[2] + 1, hud_y + HUD_HEIGHT),
+        draw_speed_block, speed_x, speed_y - 4, int(speed + 0.5), unit, font_large, font_small)
 
     # symmetric spacing around the speed block
     LEFT_CHIPS = 3
@@ -626,28 +651,49 @@ def create_hud_frame(width, height, telemetry, use_mph, state=None, enable_locat
     left_start = left_end - left_group_w
     right_start = speed_box[2] + gap + pad
 
+    def draw_chip(draw_kind, x, *look):
+        box = (x, chip_y, x + CHIP_SIZE + 1, chip_y + CHIP_SIZE + 1)
+        draw_chip_once(draw, box, draw_kind, x, chip_y, *look)
+
     # left group: blinker, gear, brake
     current_x = left_start
-    draw_blinker_chip(draw, current_x, chip_y, left_blinker, 'left', pulse=blinker_pulse)
+    draw_chip(draw_blinker_chip, current_x, left_blinker, 'left', blinker_pulse if left_blinker else 1.0)
     current_x += CHIP_SIZE + CHIP_GAP
 
-    draw_gear_chip(draw, current_x, chip_y, gear, font_medium)
+    draw_chip(draw_gear_chip, current_x, gear, font_medium)
     current_x += CHIP_SIZE + CHIP_GAP
 
     brake_value = 1.0 if brake else 0.0
-    draw_pedal_chip(draw, current_x, chip_y, brake_value, BRAKE_COLOR, 'brake', font_small)
+    draw_chip(draw_pedal_chip, current_x, brake_value, BRAKE_COLOR, 'brake', font_small)
 
     # right group: wheel, throttle, blinker
     current_x = right_start
-    draw_wheel_chip(draw, current_x, chip_y, steer_display_angle, autopilot)
+    draw_chip(draw_wheel_chip, current_x, steer_display_angle, autopilot)
     current_x += CHIP_SIZE + CHIP_GAP
 
-    draw_pedal_chip(draw, current_x, chip_y, throttle, THROTTLE_COLOR, 'throttle', font_small)
+    draw_chip(draw_pedal_chip, current_x, throttle, THROTTLE_COLOR, 'throttle', font_small)
     current_x += CHIP_SIZE + CHIP_GAP
 
-    draw_blinker_chip(draw, current_x, chip_y, right_blinker, 'right', pulse=blinker_pulse)
+    draw_chip(draw_blinker_chip, current_x, right_blinker, 'right', blinker_pulse if right_blinker else 1.0)
 
     return img
+
+def overlay_regions(args, minimap_renderer):
+    """The parts of the frame an export can draw on, as (x, y, width, height)."""
+    regions = []
+    if args.enable_sei_hud:
+        hud_x = max(0, (args.width - HUD_WIDTH) // 2)
+        regions.append((hud_x, 0, min(HUD_WIDTH, args.width), min(HUD_MARGIN_TOP + HUD_HEIGHT, args.height)))
+    if minimap_renderer is not None:
+        regions.append(minimap_renderer.region())
+    elif args.enable_location_overlay:
+        # The text decides the box size, so take its whole row: line height, padding, margin, some slack.
+        rows = min(args.height, sum(load_font(LOCATION_FONT_SIZE, needs_cjk_font(args.location_text)).getmetrics()) + LOCATION_PADDING * 2 + LOCATION_MARGIN_Y + 8)
+        regions.append((0, args.height - rows, args.width, rows))
+    if len(regions) == 2 and regions[1][1] < regions[0][1] + regions[0][3]:
+        # On a very low frame the two overlap, and shared pixels would be blended twice
+        return [(0, 0, args.width, args.height)]
+    return regions or [(0, 0, 2, 2)]
 
 def main():
     args = parse_args()
@@ -701,40 +747,57 @@ def main():
             sys.stderr.flush()
             args.enable_location_overlay = args.allow_location_fallback
 
-    sys.stderr.write(f"Rendering {total} HUD frames to {'pipe' if args.pipe else args.output_dir}...\n")
+    sys.stderr.write(f"Rendering {total} HUD frames...\n")
     sys.stderr.flush()
 
-    for i, telemetry in enumerate(messages):
-        # Create HUD frame with location overlay
-        img = create_hud_frame(
-            args.width,
-            args.height,
-            telemetry,
-            args.use_mph,
-            state,
-            args.enable_location_overlay,
-            args.location_text,
-            args.fallback_lat,
-            args.fallback_lon,
-            args.enable_sei_hud
-        )
-        if minimap_renderer is not None:
-            minimap_renderer.render_into(img, i, telemetry)
+    # Output: one text line with the regions, then per frame one raw RGBA image with those regions
+    # stacked top to bottom. The rest of the frame is always transparent, so it is never sent.
+    regions = overlay_regions(args, minimap_renderer)
+    boxes = [(x, y, x + w, y + h) for x, y, w, h in regions]
+    output = sys.stdout.buffer
+    output.write((' '.join(','.join(map(str, region)) for region in regions) + '\n').encode('ascii'))
+    output.flush()
 
-        if args.pipe:
-            # Output raw RGBA to stdout
-            sys.stdout.buffer.write(img.tobytes())
-            sys.stdout.buffer.flush()
+    canvas = Image.new('RGBA', (args.width, args.height), (0, 0, 0, 0))
+    packed = Image.new('RGBA', (max(r[2] for r in regions), sum(r[3] for r in regions)), (0, 0, 0, 0))
+
+    for i, telemetry in enumerate(messages):
+        # Frames without telemetry all look the same, so the first one is sent again
+        if telemetry is not None or i == 0 or messages[i - 1] is not None:
+            for box in boxes:
+                canvas.paste((0, 0, 0, 0), box)
+            create_hud_frame(
+                args.width,
+                args.height,
+                telemetry,
+                args.use_mph,
+                state,
+                args.enable_location_overlay,
+                args.location_text,
+                args.fallback_lat,
+                args.fallback_lon,
+                args.enable_sei_hud,
+                img=canvas
+            )
+            if minimap_renderer is not None:
+                minimap_renderer.render_into(canvas, i, telemetry)
+
+            top = 0
+            for box in boxes:
+                packed.paste(canvas.crop(box), (0, top))
+                top += box[3] - box[1]
+            frame_bytes = packed.tobytes()
         else:
-            # Save as PNG file
-            frame_path = f"{args.output_dir}/frame_{i:06d}.png"
-            img.save(frame_path, 'PNG')
+            state.advance()
+
+        output.write(frame_bytes)
 
         # Progress reporting
         if (i + 1) % 10 == 0 or (i + 1) == total:
             sys.stderr.write(f"\rRendered {i+1}/{total} frames ({(i+1)/total*100:.1f}%)")
             sys.stderr.flush()
 
+    output.flush()
     sys.stderr.write("\nHUD rendering complete\n")
     sys.stderr.flush()
 

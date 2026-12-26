@@ -6,7 +6,7 @@
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
 @implements IAsyncDisposable
 
-<MudDialog Class="pa-2" MaxWidth="MaxWidth.Large" FullWidth="true">
+<MudDialog DefaultFocus="DefaultFocus.FirstChild" Class="pa-2" MaxWidth="MaxWidth.Large" FullWidth="true">
     <DialogContent>
         <div class="mt-2">
             <MudTable Items="_items" Dense="true" Hover="true">
@@ -72,6 +72,7 @@
     [CascadingParameter] MudDialogInstance MudDialog { get; set; }
     [Inject] HttpClient Http { get; set; }
     [Inject] StatusHubClient StatusHubClient { get; set; }
+    [Inject] ISnackbar Snackbar { get; set; }
 
     private readonly SemaphoreSlim _loadSemaphore = new(1, 1);
     private readonly HashSet<string> _canceling = new();
@@ -83,9 +84,9 @@
     protected override async Task OnInitializedAsync()
     {
         _subscription = StatusHubClient.RegisterExportHandler(HandleExportStatusAsync);
-        await StatusHubClient.EnsureConnectedAsync();
-        await StatusHubClient.SubscribeToAllExportsAsync();
+        var subscribing = StatusHubClient.SubscribeToAllExportsAsync();
         _subscribedToAll = true;
+        await Task.WhenAny(subscribing, Task.Delay(1000)); // behind some proxies the hub never answers
         await LoadAsync();
     }
 
@@ -225,6 +226,7 @@
             }
             else
             {
+                Snackbar.Add(await response.ReadErrorAsync(), Severity.Error);
                 _deleting.Remove(jobId);
                 await InvokeAsync(StateHasChanged);
             }

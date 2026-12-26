@@ -29,6 +29,23 @@ public class EventExtensionsTests
         Assert.Null(e.TriggerTileCamera());
     }
 
+    [Theory]
+    [InlineData(ClipType.Saved, "user_interaction_honk", EventKind.DashcamHonk)]
+    [InlineData(ClipType.Saved, "user_interaction_dashcam_panel_save", EventKind.DashcamSaved)]
+    [InlineData(ClipType.Saved, "user_interaction_dashcam_icon_tapped", EventKind.DashcamSaved)]
+    [InlineData(ClipType.Saved, "user_interaction_dashcam_launcher_action_tapped", EventKind.DashcamSaved)]
+    [InlineData(ClipType.Saved, "user_interaction_voice", EventKind.DashcamSaved)]
+    [InlineData(ClipType.Saved, "vehicle_auto_emergency_braking", EventKind.DashcamOther)]
+    [InlineData(ClipType.Saved, null, EventKind.DashcamOther)]
+    [InlineData(ClipType.Sentry, "sentry_aware_object_detection", EventKind.SentryObjectDetection)]
+    [InlineData(ClipType.Sentry, "sentry_aware_accel_0.532005", EventKind.SentryAcceleration)]
+    [InlineData(ClipType.Sentry, "sentry_panic_accel_0.958652", EventKind.SentryAcceleration)]
+    [InlineData(ClipType.Sentry, "sentry_locked_handle_pulled", EventKind.SentryOther)]
+    [InlineData(ClipType.Sentry, null, EventKind.SentryOther)]
+    [InlineData(ClipType.Recent, null, EventKind.Recent)]
+    public void EventKind_ComesFromTheReason(ClipType type, string reason, EventKind expected)
+        => Assert.Equal(expected, EventKinds.Of(type, reason));
+
     [Fact]
     public void TriggerTileCamera_NullEvent_ReturnsNull()
     {

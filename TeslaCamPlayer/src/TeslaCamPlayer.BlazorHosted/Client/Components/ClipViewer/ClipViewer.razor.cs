@@ -1,7 +1,6 @@
 using Microsoft.AspNetCore.Components;
 using Microsoft.JSInterop;
 using System.Linq;
-using System.Timers;
 using TeslaCamPlayer.BlazorHosted.Client.Models;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
@@ -33,14 +32,7 @@ public partial class ClipViewer : ComponentBase, IDisposable
     [Parameter]
     public bool IsExportMode { get; set; }
 
-    protected override void OnInitialized()
-    {
-        _setVideoTimeDebounceTimer = new(500);
-        _setVideoTimeDebounceTimer.Elapsed += ScrubVideoDebounceTick;
-        _seiInitTask = InitializeSeiParsingAsync();
-    }
-
-    protected override void OnAfterRender(bool firstRender)
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender)
         {
@@ -48,19 +40,12 @@ public partial class ClipViewer : ComponentBase, IDisposable
         }
 
         _objRef = DotNetObjectReference.Create(this);
-        foreach (var tile in _tiles)
-        {
-            if (tile.Player == null)
-            {
-                continue;
-            }
-
-            tile.Player.Loaded += () => { _videoLoadedEventCount++; };
-        }
 
         // Keep tile labels inside the letterboxed video frame (self-updating via
         // ResizeObserver + loadedmetadata after this one call).
-        try { JsRuntime?.InvokeVoidAsync("clipViewer.observeVideoFraming", _gridElement); } catch { }
+        try { _ = JsRuntime.InvokeVoidAsync("clipViewer.observeVideoFraming", _gridElement); } catch { }
+
+        await CreatePlayerAsync();
     }
 
     protected override async Task OnParametersSetAsync()
@@ -78,7 +63,7 @@ public partial class ClipViewer : ComponentBase, IDisposable
         // `with { }` copies: CameraFilter is mutated in place, so aliasing it would freeze the check.
         _lastAppliedCameraFilter = CameraFilter with { };
 
-        await InvokeAsync(StateHasChanged);
+        await UpdateVisibleCamerasAsync(_fullscreenTile);
     }
 
     private Tile? _triggerTile;
@@ -86,7 +71,6 @@ public partial class ClipViewer : ComponentBase, IDisposable
     public async Task SetClipAsync(Clip clip)
     {
         _clip = clip;
-        _minimapDiscontinuityPending = true;
         _triggerTile = clip?.Event.TriggerTileCamera() switch
         {
             Cameras.Front => Tile.Front,
@@ -97,14 +81,24 @@ public partial class ClipViewer : ComponentBase, IDisposable
             Cameras.RightBPillar => Tile.RightPillar,
             _ => null
         };
-        await EnsurePlayersReadyAsync();
-        TimelineValue = 0;
+        _timelineValue = 0;
         _timelineMaxSeconds = (clip.EndDate - clip.StartDate).TotalSeconds;
         _exportRange = (0, _timelineMaxSeconds);
         _exportIntervals.Clear();
 
         _currentSegment = _clip.Segments.First();
-        await SetCurrentSegmentVideosAsync();
+        _seiMetadataAvailable = false;
+        StateHasChanged();
+        if (_fullscreenTile is { } tile && clip.Segments.All(s => _tileLookup[tile].SourceFor(s) == null))
+        {
+            await ExitFullscreen(); // the new event has no such camera
+        }
+
+        await UpdateVisibleCamerasAsync(_fullscreenTile);
+        if (_clip == clip) // or another event was opened meanwhile
+        {
+            await CallPlayerAsync("load", clip.DirectoryPath);
+        }
     }
 
     [JSInvokable]
@@ -113,18 +107,12 @@ public partial class ClipViewer : ComponentBase, IDisposable
 
     public void Dispose()
     {
+        _ = CallPlayerAsync("dispose");
         try { JsRuntime?.InvokeVoidAsync("unregisterEscHandler"); } catch { }
         try { _objRef?.Dispose(); } catch { }
         try { _seiHudRef?.DisposeAsync(); } catch { }
         try { _seiMinimapRef?.DisposeAsync(); } catch { }
-        try { _seiParserModule?.DisposeAsync(); } catch { }
     }
-
-    private async void ScrubVideoDebounceTick(object _, ElapsedEventArgs __)
-        => await ScrubToSliderTime();
-
-    private static Task AwaitUiUpdate()
-        => Task.CompletedTask;
 
     // Export helpers
 
@@ -190,8 +178,11 @@ public partial class ClipViewer : ComponentBase, IDisposable
 
     public (IReadOnlyList<Cameras> OrderedCameras, int Columns) GetVisibleCamerasAndColumns()
     {
+        // Those with video anywhere in the selection: the minute at the playhead can lack one of them.
+        var selected = GetSelectedIntervals();
+        var segments = _clip.Segments.Where(s => selected.Any(i => i.StartUtc < s.EndDate && i.EndUtc > s.StartDate)).ToList();
         var cams = _tiles
-            .Where(t => IsTileVisible(t.Tile))
+            .Where(t => t.IsEnabled(CameraFilter) && segments.Any(s => !string.IsNullOrWhiteSpace(t.SourceFor(s))))
             .Select(t => t.Tile switch
             {
                 Tile.Front => Cameras.Front,
@@ -229,7 +220,7 @@ public partial class ClipViewer : ComponentBase, IDisposable
         var seconds = _exportIntervals.Count > 0
             ? _exportIntervals.Sum(i => i.End - i.Start)
             : _exportRange.End - _exportRange.Start;
-        return TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString();
+        return TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(@"hh\:mm\:ss");
     }
 
     private Task OnExportStartChanged(double val)

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Caching.Memory;
 using TeslaCamPlayer.BlazorHosted.Server.Models;
@@ -144,6 +146,26 @@ public sealed class MinimapRouteServiceTests
     }
 
     [Fact]
+    public async Task Route_FramesWithoutTelemetry_BreakTheRouteAndKeepTheirTime()
+    {
+        var start = DateTime.UtcNow;
+        var segment = CreateSegment(start, start.AddSeconds(2), "front.mp4");
+        var parser = new FakeSeiParserService
+        {
+            ["front.mp4"] = [null, null, Point(44.4, 26.2), Point(44.40001, 26.2), null, Point(44.40002, 26.2)]
+        };
+        var timing = new FakeMp4TimingService
+        {
+            ["front.mp4"] = Timeline(0, 250, 500, 750, 1_000, 1_250)
+        };
+
+        var result = await CreateService(parser, timing).BuildRouteAsync(CreateClip(segment));
+
+        Assert.Equal([0.5, 0.75, 1.25], result.Points.Select(point => point.Seconds));
+        Assert.Equal([true, false, true], result.Points.Select(point => point.BreakBefore));
+    }
+
+    [Fact]
     public async Task Route_GpsJump_SetsBreakBefore()
     {
         var start = DateTime.UtcNow;
@@ -207,6 +229,138 @@ public sealed class MinimapRouteServiceTests
     }
 
     [Fact]
+    public async Task Persisted_NewProcess_ReusesRouteUntilAFileChanges()
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService();
+        var clip = CreateStoredClip(directory, parser, out var frontPath);
+
+        var scanned = await CreateStoredService(directory, parser).BuildRouteAsync(clip);
+        var reloaded = await CreateStoredService(directory, parser).BuildRouteAsync(clip);
+
+        Assert.Equal(1, parser.ExtractCount);
+        Assert.NotEmpty(scanned.Points);
+        Assert.Equal(JsonSerializer.Serialize(scanned), JsonSerializer.Serialize(reloaded));
+
+        File.SetLastWriteTimeUtc(frontPath, DateTime.UtcNow.AddSeconds(2));
+        await CreateStoredService(directory, parser).BuildRouteAsync(clip);
+        Assert.Equal(2, parser.ExtractCount);
+        Assert.Single(Directory.GetFiles(Path.Combine(directory.FullPath, "minimap-routes")));
+    }
+
+    [Fact]
+    public async Task Persisted_UnreadableVideo_IsScannedAgainNextTime()
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService { ReadFailure = new IOException("disk") };
+        var clip = CreateStoredClip(directory, parser, out _);
+
+        Assert.Empty((await CreateStoredService(directory, parser).BuildRouteAsync(clip)).Points);
+
+        parser.ReadFailure = null;
+        Assert.NotEmpty((await CreateStoredService(directory, parser).BuildRouteAsync(clip)).Points);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Persisted_BrokenStore_FallsBackToScanning(bool corruptFile)
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService();
+        var clip = CreateStoredClip(directory, parser, out _);
+        var storePath = Path.Combine(directory.FullPath, "minimap-routes");
+        if (corruptFile)
+        {
+            await CreateStoredService(directory, parser).BuildRouteAsync(clip);
+            await File.WriteAllTextAsync(Assert.Single(Directory.GetFiles(storePath)), "not a route");
+        }
+        else
+        {
+            await File.WriteAllTextAsync(storePath, "a file where the directory should be");
+        }
+
+        Assert.NotEmpty((await CreateStoredService(directory, parser).BuildRouteAsync(clip)).Points);
+    }
+
+    [Fact]
+    public async Task Persisted_DecryptedOrDeletedEvent_LeavesNoRouteBehind()
+    {
+        using var directory = new TempDirectory();
+        using var decryptedCache = new TempDirectory();
+        var parser = new FakeSeiParserService();
+        var storePath = Path.Combine(directory.FullPath, "minimap-routes");
+
+        // The decrypted copies of an encrypted event are temporary; its route must not outlive them.
+        var decrypted = CreateStoredClip(decryptedCache, parser, out _);
+        decrypted.DirectoryPath = Path.Combine(directory.FullPath, "event");
+        await CreateStoredService(directory, parser).BuildRouteAsync(decrypted);
+        Assert.False(Directory.Exists(storePath));
+
+        var clip = CreateStoredClip(directory, parser, out _);
+        var service = CreateStoredService(directory, parser);
+        await service.BuildRouteAsync(clip);
+        Assert.Single(Directory.GetFiles(storePath));
+        service.RemoveRoute(clip.DirectoryPath);
+        Assert.Empty(Directory.GetFiles(storePath));
+    }
+
+    [Fact]
+    public async Task Persisted_FullStore_DropsTheOldestRoute()
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService();
+        var clip = CreateStoredClip(directory, parser, out _);
+        var storePath = Directory.CreateDirectory(Path.Combine(directory.FullPath, "minimap-routes")).FullName;
+        for (var i = 0; i < MinimapRouteStore.MaxRoutes; i++)
+        {
+            File.Create(Path.Combine(storePath, $"{i}.json.gz")).Dispose();
+        }
+
+        var oldest = Path.Combine(storePath, "17.json.gz");
+        File.SetLastWriteTimeUtc(oldest, DateTime.UtcNow.AddDays(-1));
+
+        await CreateStoredService(directory, parser).BuildRouteAsync(clip);
+
+        Assert.Equal(MinimapRouteStore.MaxRoutes, Directory.GetFiles(storePath).Length);
+        Assert.False(File.Exists(oldest));
+    }
+
+    [Fact]
+    public async Task ConcurrentRequests_ShareOneScan()
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService { Gate = new TaskCompletionSource() };
+        var clip = CreateStoredClip(directory, parser, out _);
+        var service = CreateStoredService(directory, parser);
+
+        var requests = Enumerable.Range(0, 4).Select(_ => service.BuildRouteAsync(clip)).ToArray();
+        parser.Gate.SetResult();
+        await Task.WhenAll(requests);
+
+        Assert.Equal(1, parser.ExtractCount);
+    }
+
+    [Fact]
+    public async Task CancelledRequest_StopsItsScanAndLeavesItToTheNextOne()
+    {
+        using var directory = new TempDirectory();
+        var parser = new FakeSeiParserService { Gate = new TaskCompletionSource() };
+        var clip = CreateStoredClip(directory, parser, out _);
+        var service = CreateStoredService(directory, parser);
+        using var cancellation = new CancellationTokenSource();
+
+        var abandoned = service.BuildRouteAsync(clip, cancellation.Token);
+        var waiting = service.BuildRouteAsync(clip);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+        parser.Gate.SetResult();
+
+        Assert.NotEmpty((await waiting).Points);
+        Assert.Equal(2, parser.ExtractCount);
+    }
+
+    [Fact]
     public async Task Fallback_EventStreetCity_Returned()
     {
         var start = DateTime.UtcNow;
@@ -260,12 +414,36 @@ public sealed class MinimapRouteServiceTests
     }
 
     private static MinimapRouteService CreateService(
-        ISeiParserService parser,
-        IMp4TimingService timing)
+        FakeSeiParserService parser,
+        FakeMp4TimingService timing)
+    {
+        parser.Timing = timing;
+        return new(
+            parser,
+            new MemoryCache(new MemoryCacheOptions { SizeLimit = 64 }),
+            new MinimapRouteStore(new FakeSettingsProvider()));
+    }
+
+    // A new service on the same directory is what a restarted server sees.
+    private static MinimapRouteService CreateStoredService(TempDirectory directory, FakeSeiParserService parser)
         => new(
             parser,
-            timing,
-            new MemoryCache(new MemoryCacheOptions { SizeLimit = 64 }));
+            new MemoryCache(new MemoryCacheOptions { SizeLimit = 64 }),
+            new MinimapRouteStore(new FakeSettingsProvider
+            {
+                Settings = { CacheDatabasePath = Path.Combine(directory.FullPath, "clips.db") }
+            }));
+
+    private static Clip CreateStoredClip(TempDirectory directory, FakeSeiParserService parser, out string frontPath)
+    {
+        var eventPath = Directory.CreateDirectory(Path.Combine(directory.FullPath, "event")).FullName;
+        frontPath = Path.Combine(eventPath, "front.mp4");
+        File.WriteAllText(frontPath, "video");
+        parser[frontPath] = Telemetry(44.4, 26.2, 90, 5);
+        parser.Timing = new FakeMp4TimingService { [frontPath] = Timeline(0, 250, 500, 750, 1_000) };
+        var start = new DateTime(2026, 6, 20, 14, 11, 15, DateTimeKind.Local);
+        return new Clip(ClipType.Saved, [CreateSegment(start, start.AddSeconds(2), frontPath)]) { DirectoryPath = eventPath };
+    }
 
     private static Clip CreateClip(params ClipVideoSegment[] segments)
         => new(ClipType.Saved, segments)
@@ -325,29 +503,37 @@ public sealed class MinimapRouteServiceTests
 
         public int ExtractCount { get; private set; }
 
+        public FakeMp4TimingService Timing { get; set; }
+
+        public IOException ReadFailure { get; set; }
+
+        public TaskCompletionSource Gate { get; init; }
+
         public List<SeiMetadata> this[string path]
         {
             set => _messages[path] = value;
         }
 
-        public List<SeiMetadata> ExtractSeiMessages(string videoFilePath)
+        public async Task<SeiTelemetry> ReadTelemetryAsync(string videoFilePath, CancellationToken cancellationToken = default)
         {
             ExtractCount++;
-            return _messages.TryGetValue(videoFilePath, out var messages)
-                ? messages
-                : new List<SeiMetadata>();
-        }
+            if (Gate != null)
+            {
+                await Gate.Task.WaitAsync(cancellationToken);
+            }
 
-        public SeiMetadata GetSeiForTime(
-            List<SeiMetadata> messages,
-            double timeSeconds,
-            double frameRate = 30.0)
-            => messages.Count == 0
-                ? null
-                : messages[Math.Min((int)(timeSeconds * frameRate), messages.Count - 1)];
+            if (ReadFailure != null)
+            {
+                throw ReadFailure;
+            }
+
+            return _messages.TryGetValue(videoFilePath, out var messages)
+                ? new SeiTelemetry(messages, await Timing.GetFrameTimelineAsync(videoFilePath))
+                : new SeiTelemetry([], null);
+        }
     }
 
-    private sealed class FakeMp4TimingService : IMp4TimingService
+    private sealed class FakeMp4TimingService
     {
         private readonly Dictionary<string, Mp4FrameTimeline> _timelines = new(StringComparer.Ordinal);
 

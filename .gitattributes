@@ -1,6 +1,10 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 
+# Run inside Linux: a Windows checkout with CRLF gives an image that never starts
+root/** text eol=lf
+*.sh text eol=lf
+
 # Custom for Visual Studio
 *.cs diff=csharp
 

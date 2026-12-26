@@ -2,28 +2,33 @@ function getProperty(object, property) {
     return object[property];
 }
 
-function setProperty(object, property, value) {
-    object[property] = value;
-}
-
 // Fullscreen ESC key handling for grid tiles
 let __escHandler = null;
 function registerEscHandler(dotNetRef) {
     unregisterEscHandler();
     __escHandler = function (e) {
-        if (e && (e.key === 'Escape' || e.key === 'Esc')) {
+        // Not when it closes a dialog on top of the video
+        if (e && (e.key === 'Escape' || e.key === 'Esc') && !document.querySelector('.mud-dialog-container')) {
             try { dotNetRef.invokeMethodAsync('ExitFullscreenFromJs'); } catch { }
         }
     };
-    document.addEventListener('keydown', __escHandler, { passive: true });
+    document.addEventListener('keydown', __escHandler, { passive: true, capture: true }); // while the dialog is still there
 }
 
 function unregisterEscHandler() {
     if (__escHandler) {
-        document.removeEventListener('keydown', __escHandler);
+        document.removeEventListener('keydown', __escHandler, true);
         __escHandler = null;
     }
 }
+
+// MudBlazor hears Esc only while the focus is in the dialog. It is on the page after a click on the title, and when
+// the button that was pressed disappears (Cancel Export, Delete).
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && document.activeElement === document.body) {
+        [...document.querySelectorAll('.mud-dialog')].pop()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape' }));
+    }
+});
 
 function prefersReducedMotion() {
     return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;

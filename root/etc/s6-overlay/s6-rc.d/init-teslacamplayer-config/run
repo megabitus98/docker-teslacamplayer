@@ -1,9 +1,6 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-mkdir -p \
-    /media/{SavedClips,SentryClips,RecentClips} &>/dev/null # just so the app starts without errors
-
 # permissions
 lsiown -R abc:abc \
     /config \
@@ -12,6 +9,7 @@ lsiown -R abc:abc \
 # ensure export root is present and writable when explicitly configured
 if [ -n "${EXPORT_ROOT_PATH:-}" ]; then
     mkdir -p "$EXPORT_ROOT_PATH" || true
-    # align ownership with runtime user (abc respects PUID/PGID from base image)
-    lsiown -R abc:abc "$EXPORT_ROOT_PATH"
+    # align ownership with runtime user (abc respects PUID/PGID from base image);
+    # the folder only: it can be a share that holds other files of the user
+    lsiown abc:abc "$EXPORT_ROOT_PATH"
 fi

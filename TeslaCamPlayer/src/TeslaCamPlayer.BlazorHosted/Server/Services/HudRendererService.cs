@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,7 +28,7 @@ public class HudRendererService : IHudRendererService
         Path.Combine(AppContext.BaseDirectory, "lib", "hud_renderer.py");
 #endif
 
-    public async Task<string> RenderHudFramesToDirectoryAsync(
+    public async Task<HudFrameStream> StartAsync(
         List<HudTelemetryFrame> frames,
         HudRenderRequest request,
         CancellationToken cancellationToken)
@@ -42,7 +41,7 @@ public class HudRendererService : IHudRendererService
                                 (request.FallbackLatitude.HasValue && request.FallbackLongitude.HasValue));
 
         Log.Information(
-            "[LOCATION DEBUG] HudRendererService.RenderHudFramesToDirectoryAsync called: seiMessages={SeiCount}, locationStreetCity={StreetCity}, fallbackLat={Lat}, fallbackLon={Lon}, renderLocationOverlay={RenderLocationOverlay}, renderMinimap={RenderMinimap}, hasLocationData={HasLocationData}",
+            "[LOCATION DEBUG] HudRendererService.StartAsync called: seiMessages={SeiCount}, locationStreetCity={StreetCity}, fallbackLat={Lat}, fallbackLon={Lon}, renderLocationOverlay={RenderLocationOverlay}, renderMinimap={RenderMinimap}, hasLocationData={HasLocationData}",
             frames?.Count ?? 0,
             request.LocationStreetCity ?? "(null)",
             request.FallbackLatitude?.ToString() ?? "(null)",
@@ -67,7 +66,7 @@ public class HudRendererService : IHudRendererService
         frames ??= new List<HudTelemetryFrame> { new(null) };
 
         Log.Information(
-            "Starting HUD rendering to directory: {Count} frames, {Width}x{Height}, {FrameRate} FPS, useMph={UseMph}",
+            "Starting HUD rendering: {Count} frames, {Width}x{Height}, {FrameRate} FPS, useMph={UseMph}",
             frames.Count,
             request.Width,
             request.Height,
@@ -77,105 +76,31 @@ public class HudRendererService : IHudRendererService
         // Create output directory
         Directory.CreateDirectory(request.OutputDirectory);
 
-        // Create temp directory for SEI JSON
-        var tempDir = Path.Combine(Path.GetTempPath(), $"hud-render-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
+        // Serialize SEI messages to JSON file
+        request.SeiJsonPath = Path.Combine(request.OutputDirectory, "sei-messages.json");
+        await File.WriteAllTextAsync(request.SeiJsonPath, SerializeSeiMessages(frames), cancellationToken);
+        Log.Debug("Wrote SEI JSON to: {Path}", request.SeiJsonPath);
 
-        string seiJsonPath = null;
-        Process process = null;
+        // Build Python command arguments
+        var args = BuildPythonArgumentList(request);
+        Log.Debug("Python arguments: {Args}", string.Join(' ', args));
 
-        try
+        var psi = new ProcessStartInfo
         {
-            // Serialize SEI messages to JSON file
-            seiJsonPath = Path.Combine(tempDir, "sei-messages.json");
-            var seiJson = SerializeSeiMessages(frames);
-            await File.WriteAllTextAsync(seiJsonPath, seiJson, cancellationToken);
-            Log.Debug("Wrote SEI JSON to: {Path}", seiJsonPath);
-            request.SeiJsonPath = seiJsonPath;
-
-            // Build Python command arguments
-            var args = BuildPythonArgumentList(request);
-            Log.Debug("Python arguments: {Args}", string.Join(' ', args));
-
-            // Start Python process
-            var psi = new ProcessStartInfo
-            {
-                FileName = PythonExecutable,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = false,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            foreach (var argument in args)
-            {
-                psi.ArgumentList.Add(argument);
-            }
-
-            process = new Process { StartInfo = psi };
-
-            // Capture stderr for progress/errors
-            var stderrBuffer = new StringBuilder();
-            process.ErrorDataReceived += (sender, e) =>
-            {
-                if (e.Data != null)
-                {
-                    stderrBuffer.AppendLine(e.Data);
-                    Log.Debug("[HUD Renderer] {Message}", e.Data);
-                }
-            };
-
-            Log.Information("Starting hud_renderer.py process");
-            process.Start();
-            process.BeginErrorReadLine();
-
-            // Wait for process to complete
-            await process.WaitForExitAsync(cancellationToken);
-
-            var exitCode = process.ExitCode;
-            if (exitCode != 0)
-            {
-                var stderr = stderrBuffer.ToString();
-                Log.Error(
-                    "HUD renderer process exited with code {ExitCode}. Stderr: {Stderr}",
-                    exitCode,
-                    stderr);
-                throw new Exception($"HUD renderer failed with exit code {exitCode}");
-            }
-
-            Log.Information("HUD rendering completed successfully");
-            return request.OutputDirectory;
-        }
-        catch (OperationCanceledException)
+            FileName = PythonExecutable,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = false,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (var argument in args)
         {
-            Log.Warning("HUD rendering was cancelled");
-            process?.Kill(true);
-            throw;
+            psi.ArgumentList.Add(argument);
         }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "HUD rendering failed");
-            process?.Kill(true);
-            throw;
-        }
-        finally
-        {
-            process?.Dispose();
 
-            // Clean up temp files
-            try
-            {
-                if (Directory.Exists(tempDir))
-                {
-                    Directory.Delete(tempDir, recursive: true);
-                    Log.Debug("Cleaned up temp directory: {TempDir}", tempDir);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(ex, "Failed to clean up temp directory: {TempDir}", tempDir);
-            }
-        }
+        Log.Information("Starting hud_renderer.py process");
+        return await HudFrameStream.StartAsync(psi, cancellationToken);
     }
 
     private IReadOnlyList<string> BuildPythonArgumentList(HudRenderRequest request)
@@ -261,20 +186,13 @@ public class HudRendererService : IHudRendererService
             }
 
             // Convert to camelCase properties for Python compatibility
-            var throttlePct = msg.AcceleratorPedalPosition;
-            if (throttlePct <= 1.2f)
-            {
-                throttlePct *= 100f; // some payloads report 0-1 range
-            }
-            throttlePct = Math.Clamp(throttlePct, 0f, 100f);
-
             var obj = new
             {
-                vehicleSpeedMps = msg.VehicleSpeedMps,
+                vehicleSpeedMps = Math.Abs(msg.VehicleSpeedMps), // negative in reverse
                 steeringWheelAngle = msg.SteeringWheelAngle,
                 gearState = msg.GearState.ToString(),
                 brakeApplied = msg.BrakeApplied,
-                throttlePct,
+                throttlePct = Math.Clamp(msg.AcceleratorPedalPosition, 0f, 100f),
                 leftBlinkerOn = msg.BlinkerOnLeft,
                 rightBlinkerOn = msg.BlinkerOnRight,
                 autopilotState = msg.AutopilotState.ToString(),

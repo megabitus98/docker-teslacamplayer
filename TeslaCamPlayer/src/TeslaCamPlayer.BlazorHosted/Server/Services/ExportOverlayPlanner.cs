@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
 namespace TeslaCamPlayer.BlazorHosted.Server.Services;
@@ -38,13 +39,39 @@ public static class ExportOverlayPlanner
             hasFrontTelemetry);
 
         var resampleSei = hasFrontTelemetry &&
-                          (includeSeiHud || mapOverlay == ExportMapOverlay.Minimap);
+                          (includeSeiHud || mapOverlay != ExportMapOverlay.None);
 
         return new ExportOverlayPlan(
             mapOverlay,
             includeSeiHud,
             resampleSei,
             GetRouteHistoryResetSeconds(intervals));
+    }
+
+    /// <summary>
+    /// Filter chains that cut the stacked HUD regions out of the renderer's stream and lay each one over
+    /// <paramref name="input"/> at its own place. shortest: the HUD is always a few frames longer than the video.
+    /// </summary>
+    public static string HudFilter(string input, int hudInputIndex, IReadOnlyList<HudRegion> regions, string output)
+    {
+        var filter = new StringBuilder($";[{hudInputIndex}:v]fps=30,setpts=N/(30*TB),split={regions.Count}");
+        for (var i = 0; i < regions.Count; i++)
+        {
+            filter.Append($"[hud_{i}]");
+        }
+
+        var stackedY = 0;
+        for (var i = 0; i < regions.Count; i++)
+        {
+            var region = regions[i];
+            var label = i == regions.Count - 1 ? output : $"hud_on_{i}";
+            filter.Append($";[hud_{i}]crop={region.Width}:{region.Height}:0:{stackedY}[hud_part_{i}]")
+                  .Append($";[{input}][hud_part_{i}]overlay={region.X}:{region.Y}:shortest=1:format=rgb[{label}]");
+            stackedY += region.Height;
+            input = label;
+        }
+
+        return filter.ToString();
     }
 
     private static ExportMapOverlay SelectMapOverlay(

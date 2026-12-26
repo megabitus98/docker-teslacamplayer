@@ -1,7 +1,10 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Serilog;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Models;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
@@ -18,14 +21,59 @@ public class SettingsProvider : ISettingsProvider
 
     private readonly object _gate = new();
     private readonly string _settingsFilePath;
+    private readonly HashSet<string> _reportedEnvironmentValues = new();
+    private bool _isFileUnreadable;
+    private string? _replacedToken; // the stored one, until the new one from the environment has worked
+    private string? _replacedTokenHash;
     private Settings _settings;
     private PersistedSettings _persistedSettings;
 
-    public SettingsProvider()
+    public SettingsProvider(string? settingsFilePath = null)
     {
-        _settingsFilePath = GetSettingsFilePath();
+        _settingsFilePath = settingsFilePath ?? GetSettingsFilePath();
         _persistedSettings = LoadPersistedSettings();
+        ApplyNewConfiguredToken();
         _settings = BuildSettings(true, _persistedSettings.Values);
+    }
+
+    // The stored refresh token descends from the one in the environment or appsettings.json, which was used up
+    // long ago. A new one there means that the user has logged in again: start over with it.
+    private void ApplyNewConfiguredToken()
+    {
+        var configuredToken = BuildSettings(false, null).TeslaRefreshToken;
+        if (string.IsNullOrWhiteSpace(configuredToken))
+        {
+            return;
+        }
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(configuredToken.Trim())));
+        var knownHash = _persistedSettings.ConfiguredTokenHash;
+        _persistedSettings.ConfiguredTokenHash = hash;
+        if (string.IsNullOrEmpty(knownHash))
+        {
+            if (_persistedSettings.Values.ContainsKey(nameof(Settings.TeslaRefreshToken)))
+            {
+                RememberConfiguredToken();
+            }
+        }
+        else if (knownHash != hash && _persistedSettings.Values.Remove(nameof(Settings.TeslaRefreshToken), out _replacedToken))
+        {
+            _replacedTokenHash = knownHash;
+            Log.Information("The Tesla refresh token in the environment or appsettings.json is a new one and is used instead of the stored one.");
+        }
+    }
+
+    // At once, for the file of an older version: with a token that Tesla no longer accepts nothing else is ever saved.
+    private void RememberConfiguredToken()
+    {
+        try
+        {
+            SavePersistedSettings(_persistedSettings);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warning(ex, "Failed to save the settings to {Path}", _settingsFilePath);
+        }
     }
 
     public Settings Settings
@@ -34,7 +82,9 @@ public class SettingsProvider : ISettingsProvider
         {
             lock (_gate)
             {
-                return _settings.Clone();
+                var settings = _settings.Clone();
+                settings.ReplacedTeslaRefreshToken = _replacedToken;
+                return settings;
             }
         }
     }
@@ -66,8 +116,9 @@ public class SettingsProvider : ISettingsProvider
                 candidateOverrides.Remove(key);
             }
 
-            foreach (var (key, rawValue) in request.Values ?? new Dictionary<string, string?>())
+            foreach (var (key, sentValue) in request.Values ?? new Dictionary<string, string?>())
             {
+                var rawValue = sentValue;
                 if (resetKeys.Contains(key))
                 {
                     continue;
@@ -79,10 +130,15 @@ public class SettingsProvider : ISettingsProvider
                     continue;
                 }
 
-                // The client echoes the mask back for an untouched secret — leave the stored value alone.
-                if (definition.IsSecret && string.Equals(rawValue, SecretMask, StringComparison.Ordinal))
+                // The client echoes the mask back for an untouched secret — leave the stored value alone. A token
+                // pasted into the field lands next to the dots, which are not part of it.
+                if (definition.IsSecret && rawValue?.Contains(SecretMask[0]) == true)
                 {
-                    continue;
+                    rawValue = rawValue.Replace(SecretMask[..1], string.Empty);
+                    if (string.IsNullOrWhiteSpace(rawValue))
+                    {
+                        continue;
+                    }
                 }
 
                 var parsed = definition.Parse(rawValue);
@@ -129,12 +185,27 @@ public class SettingsProvider : ISettingsProvider
             var nextPersisted = new PersistedSettings
             {
                 IsConfigured = true,
+                ConfiguredTokenHash = persisted.ConfiguredTokenHash,
                 Values = candidateOverrides
                     .Where(kvp => !string.IsNullOrWhiteSpace(kvp.Value))
                     .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase)
             };
 
-            SavePersistedSettings(nextPersisted);
+            try
+            {
+                SavePersistedSettings(nextPersisted);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Error(ex, "Failed to save the settings to {Path}", _settingsFilePath);
+                return new SaveAppSettingsResponse
+                {
+                    Success = false,
+                    Message = $"The settings could not be saved to {_settingsFilePath}: {ex.Message}",
+                    Settings = BuildResponse(_settings.Clone(), baseline, persisted)
+                };
+            }
+
             _persistedSettings = nextPersisted;
             _settings = candidate;
 
@@ -170,6 +241,16 @@ public class SettingsProvider : ISettingsProvider
             SavePersistedSettings(next);
             _persistedSettings = next;
             _settings = BuildSettings(true, next.Values);
+        }
+    }
+
+    public void CheckThatItCanBeSaved()
+    {
+        lock (_gate)
+        {
+            WriteSettingsFile(File.Exists(_settingsFilePath)
+                ? File.ReadAllBytes(_settingsFilePath)
+                : JsonSerializer.SerializeToUtf8Bytes(_persistedSettings, JsonOptions));
         }
     }
 
@@ -260,7 +341,6 @@ public class SettingsProvider : ISettingsProvider
     private Settings BuildSettings(bool includeOverrides, Dictionary<string, string?>? overrides)
     {
         var settings = LoadJsonSettings();
-        NormalizeSettings(settings);
 
         foreach (var definition in Definitions)
         {
@@ -275,9 +355,11 @@ public class SettingsProvider : ISettingsProvider
             {
                 definition.ApplyValue(settings, parsed.Value ?? string.Empty);
             }
+            else if (_reportedEnvironmentValues.Add(definition.Key))
+            {
+                Log.Warning("The value of {Variable} is ignored. {Error}", definition.EnvVarNames[0], parsed.Error);
+            }
         }
-
-        NormalizeSettings(settings);
 
         if (includeOverrides && overrides != null)
         {
@@ -296,6 +378,7 @@ public class SettingsProvider : ISettingsProvider
             }
         }
 
+        // Last, because the defaults of some paths follow from others.
         NormalizeSettings(settings);
         return settings;
     }
@@ -327,11 +410,36 @@ public class SettingsProvider : ISettingsProvider
         catch (Exception ex)
         {
             Log.Warning(ex, "Failed to load WebUI settings from {Path}. Falling back to environment and appsettings.", _settingsFilePath);
+            _isFileUnreadable = true;
             return new PersistedSettings();
         }
     }
 
     private void SavePersistedSettings(PersistedSettings settings)
+    {
+        if (_isFileUnreadable && File.Exists(_settingsFilePath))
+        {
+            File.Copy(_settingsFilePath, _settingsFilePath + ".unreadable", overwrite: true); // it may hold the only Tesla token
+        }
+
+        var keepsReplacedToken = _replacedToken != null && !settings.Values.ContainsKey(nameof(Settings.TeslaRefreshToken));
+        if (keepsReplacedToken)
+        {
+            settings = Clone(settings);
+            settings.Values[nameof(Settings.TeslaRefreshToken)] = _replacedToken;
+            settings.ConfiguredTokenHash = _replacedTokenHash;
+        }
+
+        WriteSettingsFile(JsonSerializer.SerializeToUtf8Bytes(settings, JsonOptions));
+        _isFileUnreadable = false;
+        if (!keepsReplacedToken)
+        {
+            _replacedToken = null;
+        }
+    }
+
+    // Written next to the old file and then put in its place: a full disk or a crash must not cost the Tesla token.
+    private void WriteSettingsFile(byte[] content)
     {
         var directory = Path.GetDirectoryName(_settingsFilePath);
         if (!string.IsNullOrWhiteSpace(directory))
@@ -339,7 +447,36 @@ public class SettingsProvider : ISettingsProvider
             Directory.CreateDirectory(directory);
         }
 
-        File.WriteAllText(_settingsFilePath, JsonSerializer.Serialize(settings, JsonOptions));
+        var temporaryPath = _settingsFilePath + ".tmp";
+        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        using (var stream = new FileStream(temporaryPath, options))
+        {
+            stream.Write(content);
+            stream.Flush(flushToDisk: true);
+        }
+
+        try
+        {
+            File.Move(temporaryPath, _settingsFilePath, overwrite: true);
+        }
+        catch (IOException) when (File.Exists(_settingsFilePath))
+        {
+            // A single file mounted into a container cannot be replaced, only written. It is not emptied first:
+            // on a full disk it keeps its content.
+            using (var stream = new FileStream(_settingsFilePath, FileMode.Open, FileAccess.Write))
+            {
+                stream.Write(content);
+                stream.SetLength(content.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Delete(temporaryPath);
+        }
     }
 
     private static string GetSettingsFilePath()
@@ -394,7 +531,9 @@ public class SettingsProvider : ISettingsProvider
             var value = Environment.GetEnvironmentVariable(envVarName);
             if (value != null)
             {
-                return value;
+                // - NAME="value" in the list form of docker-compose.yaml passes the quotes on.
+                value = value.Trim();
+                return value.Length > 1 && value[0] is '"' or '\'' && value[^1] == value[0] ? value[1..^1].Trim() : value;
             }
         }
 
@@ -444,6 +583,15 @@ public class SettingsProvider : ISettingsProvider
             settings.DecryptedCachePath = !string.IsNullOrWhiteSpace(cacheDir)
                 ? Path.Combine(cacheDir, "decrypted")
                 : Path.Combine(AppContext.BaseDirectory, "decrypted");
+        }
+
+        // Decrypted copies get the path of the recording and the oldest ones are deleted: never do that where
+        // the clips, the database or the exports are.
+        var otherFolders = new[] { settings.ClipsRootPath, Path.GetDirectoryName(settings.CacheDatabasePath), settings.ExportRootPath };
+        while (otherFolders.Any(folder => !string.IsNullOrWhiteSpace(folder)
+            && PathSafety.IsUnder(Path.GetFullPath(settings.DecryptedCachePath), folder)))
+        {
+            settings.DecryptedCachePath = Path.Combine(settings.DecryptedCachePath, "decrypted");
         }
 
         if (settings.DecryptedCacheMaxGb <= 0)
@@ -502,6 +650,7 @@ public class SettingsProvider : ISettingsProvider
                 nameof(Settings.ClipsRootPath) => ValidateClipsRootPath(settings.ClipsRootPath),
                 nameof(Settings.CacheDatabasePath) => ValidateFilePath(settings.CacheDatabasePath, createDirectories),
                 nameof(Settings.ExportRootPath) => ValidateDirectoryPath(settings.ExportRootPath, createDirectories),
+                nameof(Settings.DecryptedCachePath) => ValidateDirectoryPath(settings.DecryptedCachePath, createDirectories),
                 _ => null
             };
         }
@@ -578,11 +727,12 @@ public class SettingsProvider : ISettingsProvider
         => new()
         {
             IsConfigured = settings.IsConfigured,
+            ConfiguredTokenHash = settings.ConfiguredTokenHash,
             Values = new Dictionary<string, string?>(settings.Values, StringComparer.OrdinalIgnoreCase)
         };
 
     private static bool StringEquals(string? left, string? right)
-        => string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        => string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.Ordinal);
 
     private static AppSettingDefinition? FindDefinition(string key)
         => Definitions.FirstOrDefault(d => string.Equals(d.Key, key, StringComparison.OrdinalIgnoreCase));
@@ -774,7 +924,7 @@ public class SettingsProvider : ISettingsProvider
             new AppSettingDefinition(
                 nameof(Settings.DecryptedCachePath),
                 "Decrypted cache path",
-                "Folder where decrypted copies of encrypted clips are cached.",
+                "Folder where decrypted copies of encrypted clips are cached. In a folder that also holds the clips, the database or the exports, the subfolder 'decrypted' is used.",
                 "text",
                 new[] { "DECRYPTED_CACHE_PATH", "DecryptedCachePath" },
                 settings => settings.DecryptedCachePath,
@@ -913,6 +1063,10 @@ public class SettingsProvider : ISettingsProvider
     private sealed class PersistedSettings
     {
         public bool IsConfigured { get; set; }
+
+        /// <summary>Which refresh token the environment or appsettings.json had, to notice a new one.</summary>
+        public string? ConfiguredTokenHash { get; set; }
+
         public Dictionary<string, string?> Values { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

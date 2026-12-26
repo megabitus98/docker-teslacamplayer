@@ -18,4 +18,22 @@ public static class PathSafety
         return fullPath.Equals(rootWithoutSeparator, StringComparison.OrdinalIgnoreCase)
             || fullPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase);
     }
+
+    public static bool AreEqual(string firstPath, string secondPath)
+    {
+        if (string.IsNullOrWhiteSpace(firstPath) || string.IsNullOrWhiteSpace(secondPath))
+            return false;
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(firstPath),
+                Path.GetFullPath(secondPath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

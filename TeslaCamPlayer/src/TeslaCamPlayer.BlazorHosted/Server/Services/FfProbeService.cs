@@ -22,13 +22,13 @@ public abstract class FfProbeService : IFfProbeService
                     RedirectStandardOutput = true,
                     CreateNoWindow = true,
                     UseShellExecute = false,
-                    Arguments = videoFilePath
+                    ArgumentList = { videoFilePath }
                 }
             };
 
             process.Start();
-            await process.WaitForExitAsync();
             var output = await process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
             return Helpers.ParseFfProbeOutputHelper.GetDuration(output);
         }
         catch (Exception e)
@@ -65,7 +65,7 @@ public sealed class HybridDurationProbeService : IFfProbeService
 
     public async Task<TimeSpan?> GetVideoFileDurationAsync(string videoFilePath)
     {
-        var native = await Mp4DurationReader.TryReadDurationAsync(videoFilePath).ConfigureAwait(false);
+        var native = await Mp4SampleTable.TryReadDurationAsync(videoFilePath).ConfigureAwait(false);
         if (native.HasValue)
             return native;
 

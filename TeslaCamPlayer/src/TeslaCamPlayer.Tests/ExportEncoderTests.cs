@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using TeslaCamPlayer.BlazorHosted.Server.Services;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 using Xunit;
 
@@ -76,6 +77,18 @@ public class ExportEncoderTests
     {
         Assert.Equal(new[] { "-vaapi_device", "/dev/dri/renderD128" }, ExportEncoder.GlobalArgs("h264_vaapi"));
         Assert.Empty(ExportEncoder.GlobalArgs("libx264"));
+    }
+
+    [Fact]
+    public void Probe_UsesASizeThatEveryGpuEncodes()
+    {
+        var arguments = string.Join(' ', FfmpegCapabilitiesService.ProbeArguments("h264_vaapi"));
+
+        // Recent NVIDIA and AMD cards refuse small pictures such as 64x64.
+        Assert.Equal(
+            "-hide_banner -v error -vaapi_device /dev/dri/renderD128 -f lavfi -i color=black:size=1280x720:rate=30 " +
+            "-vf format=nv12,hwupload -frames:v 3 -c:v h264_vaapi -f null -",
+            arguments);
     }
 
     [Fact]

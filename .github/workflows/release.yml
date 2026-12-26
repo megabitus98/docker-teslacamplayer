@@ -278,6 +278,7 @@ jobs:
           EOF
           cat > "dist/${{ matrix.rid }}/run.sh" <<'EOF'
           #!/usr/bin/env bash
+          cd "$(dirname "$0")"
           echo "Starting TeslaCam Player on http://localhost:5000"
           exec ./TeslaCamPlayer.BlazorHosted.Server
           EOF
@@ -306,6 +307,7 @@ jobs:
           '@ | Out-File -FilePath (Join-Path $out "appsettings.json") -Encoding UTF8 -Force
           @'
           @echo off
+          cd /d "%~dp0"
           echo Starting TeslaCam Player on http://localhost:5000
           TeslaCamPlayer.BlazorHosted.Server.exe
           '@ | Out-File -FilePath (Join-Path $out "run.bat") -Encoding ASCII -Force

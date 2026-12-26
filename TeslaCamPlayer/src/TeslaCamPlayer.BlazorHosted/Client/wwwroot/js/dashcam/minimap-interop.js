@@ -8,6 +8,7 @@ import {
     maximumLabelCount,
     normalizeAngle,
     selectLabelAnchors,
+    shortestAngleDelta,
     smoothHeading,
     splitRouteSegments,
     shouldStartMinimap,
@@ -38,6 +39,12 @@ const MAJOR_CLASSES = [
     "secondary",
     "tertiary"
 ];
+const ROUTE_UPDATE_MS = 200; // each update is cut into tiles again; the end of the line is under the arrow
+const STREET_UPDATE_MS = 350;
+const SETTLE_MS = 1_500; // street names need a few looks at the map after the car has stopped
+const TILES_WAIT_MS = 10_000;
+const VISIBLE_DEGREES = 1e-6; // about a tenth of a pixel, for the position ...
+const VISIBLE_TURN = 0.05; // ... and at the edge of the disc, for the heading
 
 export function initializeMinimap(container, options) {
     if (!container) {
@@ -55,6 +62,7 @@ export function initializeMinimap(container, options) {
     let readinessTimer = 0;
     let gpsReadinessTimer = 0;
     let animationFrame = 0;
+    let routeOwner = null; // the event that the route belongs to
     let routePoints = [];
     let routeSegments = [];
     let routeIndex = buildRouteIndex([]);
@@ -68,6 +76,9 @@ export function initializeMinimap(container, options) {
     let lastFrameTime = performance.now();
     let lastRouteUpdate = 0;
     let lastStreetUpdate = 0;
+    let awakeUntil = 0;
+    let drawn = null; // the camera and route position that the map shows
+    let discDiameter = 0;
     let streetState = {
         current: "",
         candidate: null,
@@ -78,8 +89,19 @@ export function initializeMinimap(container, options) {
     const onMotionPreferenceChanged = event => {
         reduceMotion = Boolean(event.matches);
         snapOnNextFrame = true;
+        wake();
     };
     motionPreference?.addEventListener?.("change", onMotionPreferenceChanged);
+    const discObserver = new ResizeObserver(entries => {
+        discDiameter = entries[0].contentRect.width;
+        positionNorthBadge();
+        if (discDiameter > 0) {
+            map?.resize();
+            drawn = null; // the route was cut to the old size
+            wake();
+        }
+    });
+    discObserver.observe(dom.disc);
 
     function startMap() {
         clearTimeout(readinessTimer);
@@ -90,6 +112,11 @@ export function initializeMinimap(container, options) {
         dom.root.classList.remove("is-fallback");
 
         if (!globalThis.maplibregl?.Map) {
+            if (document.readyState !== "complete") {
+                // Its script is deferred, so on a slow connection the route can be here first.
+                window.addEventListener("load", startMapLate, { once: true });
+                return;
+            }
             switchToFallback("Map engine unavailable");
             return;
         }
@@ -123,40 +150,62 @@ export function initializeMinimap(container, options) {
                 });
                 updateRouteSources(true);
                 updateStreetFeatures(performance.now());
+                drawn = null;
+                wake();
             });
             map.on("sourcedata", event => {
-                if (event.sourceId === "openmaptiles" && event.isSourceLoaded) {
+                if (event.sourceId !== "openmaptiles") {
+                    return;
+                }
+                if (event.isSourceLoaded) {
                     sourceReady = true;
                     clearTimeout(readinessTimer);
                 }
+                wake(SETTLE_MS); // new streets may have arrived
             });
             map.on("error", event => {
                 const message = String(event?.error?.message ?? "");
                 if (/glyph|font/i.test(message)) {
                     switchToFallback("Map labels unavailable");
+                } else if (event?.sourceId === "openmaptiles" && !event.tile) {
+                    switchToFallback("Map data unavailable"); // not even the list of tiles: there is no internet
                 }
             });
 
-            readinessTimer = window.setTimeout(() => {
-                if (!sourceReady) {
-                    switchToFallback("Map data unavailable");
-                }
-            }, 3_000);
+            readinessTimer = window.setTimeout(giveUpOnTiles, TILES_WAIT_MS);
         } catch (error) {
             console.warn("Minimap initialization failed:", error);
             switchToFallback("Map unavailable");
         }
     }
 
+    function startMapLate() {
+        if (!disposed && !map) {
+            startMap();
+        }
+    }
+
+    function giveUpOnTiles() {
+        if (document.hidden) {
+            // The browser draws nothing in a background tab, so the map has not asked for its tiles yet.
+            document.addEventListener("visibilitychange", () => {
+                clearTimeout(readinessTimer);
+                readinessTimer = window.setTimeout(giveUpOnTiles, TILES_WAIT_MS);
+            }, { once: true });
+        } else if (map && !sourceReady) {
+            switchToFallback("Map data unavailable");
+        }
+    }
+
     function initialCenter() {
-        const first = routePoints[0];
+        const first = targetTelemetry ?? routePoints[0];
         return first
             ? [first.longitude, first.latitude]
             : [0, 0];
     }
 
     function initialBearing() {
-        return routePoints[0]?.heading ?? 0;
+        return (targetTelemetry ?? routePoints[0])?.heading ?? 0;
     }
 
     function removeMap() {
@@ -194,7 +243,20 @@ export function initializeMinimap(container, options) {
         dom.fallbackSecondary.textContent = coordinates || reason;
     }
 
-    function setRoute(routeResponse) {
+    /** The player opens an event. Its route can take seconds: until then nothing may show the last place. */
+    function openEvent(path) {
+        clearTelemetry();
+        if (path !== routeOwner) { // it is not the same event again, and the route was not faster than the player
+            setRoute({}, path);
+            clearTimeout(gpsReadinessTimer); // nobody knows yet whether it has GPS
+        }
+    }
+
+    function setRoute(routeResponse, path) {
+        if (routeOwner !== null && path !== routeOwner) {
+            streetState = { current: "", candidate: null, candidateSince: 0 };
+        }
+        routeOwner = path;
         clearTimeout(gpsReadinessTimer);
         const rawPoints = routeResponse?.points ?? routeResponse?.Points ?? [];
         routePoints = rawPoints
@@ -207,17 +269,14 @@ export function initializeMinimap(container, options) {
             routeResponse?.fallbackLocation ??
             routeResponse?.FallbackLocation ??
             "").trim();
-        streetState = {
-            current: fallbackLocation,
-            candidate: null,
-            candidateSince: performance.now()
-        };
         updateStreetPlate();
         updateFallbackText();
 
         const first = routePoints[0];
         if (first) {
-            targetEventSeconds = first.seconds;
+            if (!targetTelemetry) {
+                targetEventSeconds = first.seconds;
+            }
             displayEventSeconds = first.seconds;
             displayCenter = [first.longitude, first.latitude];
             displayBearing = first.heading;
@@ -227,6 +286,7 @@ export function initializeMinimap(container, options) {
             gpsReadinessTimer = window.setTimeout(() => {
                 if (!targetTelemetry) {
                     switchToFallback("GPS unavailable");
+                    failed = false; // the map itself works, if telemetry still comes
                 }
             }, 3_000);
         }
@@ -247,13 +307,14 @@ export function initializeMinimap(container, options) {
             });
             updateRouteSources(true);
         }
+        drawn = null;
+        wake();
     }
 
     function updateTelemetry(rawTelemetry, eventSeconds, discontinuity = false) {
         const telemetry = normalizeTelemetry(rawTelemetry);
         if (!telemetry) {
-            targetTelemetry = null;
-            updateFallbackText();
+            clearTelemetry();
             return;
         }
 
@@ -261,10 +322,18 @@ export function initializeMinimap(container, options) {
         clearTimeout(gpsReadinessTimer);
         targetEventSeconds = numberOr(eventSeconds, targetEventSeconds);
         snapOnNextFrame ||= Boolean(discontinuity);
-        updateFallbackText();
+        if (failed) {
+            updateFallbackText();
+        } else if (visible && !map) {
+            startMap(); // the route is late or could not be loaded, but the car says where it is
+        }
+        wake();
     }
 
     function setVisible(nextVisible) {
+        if (Boolean(nextVisible) === visible) {
+            return; // called on every render of the page
+        }
         const wasVisible = visible;
         visible = Boolean(nextVisible);
         container.hidden = !visible;
@@ -279,19 +348,27 @@ export function initializeMinimap(container, options) {
         } else if (visible && map) {
             requestAnimationFrame(() => map?.resize());
         }
+        wake();
     }
 
     function clearTelemetry() {
-        targetTelemetry = null;
         snapOnNextFrame = true;
-        updateFallbackText();
+        if (targetTelemetry) {
+            targetTelemetry = null;
+            updateFallbackText();
+        }
+    }
+
+    /** Frames are only asked for while something moves: a paused video leaves the page completely idle. */
+    function wake(milliseconds = 0) {
+        awakeUntil = Math.max(awakeUntil, performance.now() + milliseconds);
+        if (!animationFrame && !disposed) {
+            animationFrame = requestAnimationFrame(animate);
+        }
     }
 
     function animate(now) {
-        if (disposed) {
-            return;
-        }
-
+        animationFrame = 0;
         const elapsed = Math.max(0, Math.min(250, now - lastFrameTime));
         lastFrameTime = now;
         if (visible && targetTelemetry) {
@@ -303,7 +380,8 @@ export function initializeMinimap(container, options) {
                 ? targetTelemetry.heading
                 : routePosition?.heading ?? displayBearing;
 
-            if (reduceMotion || snapOnNextFrame || !displayCenter) {
+            const jumped = snapOnNextFrame || !displayCenter;
+            if (jumped || reduceMotion) {
                 displayCenter = targetCenter;
                 displayBearing = normalizeAngle(targetBearing);
                 displayEventSeconds = targetEventSeconds;
@@ -327,51 +405,65 @@ export function initializeMinimap(container, options) {
                     (targetEventSeconds - displayEventSeconds) * centerFraction;
             }
 
-            if (mapLoaded && map) {
-                map.jumpTo({
-                    center: displayCenter,
-                    bearing: displayBearing,
-                    zoom: numberOr(theme.virtualZoom, 15)
-                });
+            const moved = !drawn ||
+                Math.abs(displayCenter[0] - drawn.center[0]) > VISIBLE_DEGREES ||
+                Math.abs(displayCenter[1] - drawn.center[1]) > VISIBLE_DEGREES ||
+                Math.abs(shortestAngleDelta(drawn.bearing, displayBearing)) > VISIBLE_TURN;
+            if (moved) {
+                drawn = { center: displayCenter, bearing: displayBearing, seconds: drawn?.seconds };
+                positionNorthBadge();
+                awakeUntil = now + SETTLE_MS;
+            }
 
-                if (now - lastRouteUpdate >= 30) {
+            if (mapLoaded && map) {
+                if (moved) {
+                    map.jumpTo({
+                        center: displayCenter,
+                        bearing: displayBearing,
+                        zoom: numberOr(theme.virtualZoom, 15)
+                    });
+                }
+
+                if (displayEventSeconds !== drawn.seconds &&
+                    (jumped || now - lastRouteUpdate >= ROUTE_UPDATE_MS)) {
                     updateRouteSources();
+                    drawn.seconds = displayEventSeconds;
                     lastRouteUpdate = now;
                 }
-                if (now - lastStreetUpdate >= 350) {
+                if (now < awakeUntil && now - lastStreetUpdate >= STREET_UPDATE_MS) {
                     updateStreetFeatures(now);
                     lastStreetUpdate = now;
                 }
             }
 
-            positionNorthBadge();
+            if (now < awakeUntil) {
+                animationFrame = requestAnimationFrame(animate);
+            }
         }
-
-        animationFrame = requestAnimationFrame(animate);
     }
 
     function positionNorthBadge() {
-        const diameter = dom.disc.clientWidth;
-        if (diameter <= 0) {
+        if (discDiameter <= 0) {
             return;
         }
 
-        const center = diameter / 2;
+        const center = discDiameter / 2;
         const badge = northBadgePosition(
             displayBearing,
             center,
             center,
             Math.max(0, center - 14));
-        dom.north.style.left = `${badge.x}px`;
-        dom.north.style.top = `${badge.y}px`;
+        // Relative to its place in the stylesheet (centred, 14 px from the top), without a new layout.
+        dom.north.style.transform =
+            `translate(-50%, -50%) translate(${(badge.x - center).toFixed(1)}px, ${(badge.y - 14).toFixed(1)}px)`;
     }
 
     function updateRouteSources(force = false) {
-        if (!mapLoaded || !map || routePoints.length === 0) {
+        if (!mapLoaded || !map) {
             return;
         }
 
-        if (!force && !Number.isFinite(displayEventSeconds)) {
+        if (!force && (routePoints.length === 0 || !Number.isFinite(displayEventSeconds))) {
             return;
         }
 
@@ -504,14 +596,14 @@ export function initializeMinimap(container, options) {
         clearTimeout(readinessTimer);
         clearTimeout(gpsReadinessTimer);
         cancelAnimationFrame(animationFrame);
+        discObserver.disconnect();
         motionPreference?.removeEventListener?.("change", onMotionPreferenceChanged);
         removeMap();
         container.replaceChildren();
     }
 
-    animationFrame = requestAnimationFrame(animate);
-
     return {
+        openEvent,
         setRoute,
         updateTelemetry,
         clearTelemetry,
@@ -771,7 +863,7 @@ function normalizeTelemetry(raw) {
         latitude,
         longitude,
         heading: normalizeAngle(pickNumber(raw, ["headingDeg", "heading_deg"], 0)),
-        speedMps: Math.max(0, pickNumber(raw, ["vehicleSpeedMps", "vehicle_speed_mps"], 0))
+        speedMps: Math.abs(pickNumber(raw, ["vehicleSpeedMps", "vehicle_speed_mps"], 0)) // negative in reverse
     };
 }
 

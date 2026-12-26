@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using System.Threading.Tasks;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
@@ -14,7 +13,7 @@ public partial class ClipViewer
             return string.Empty;
         }
 
-        var currentTime = _clip.StartDate.AddSeconds(TimelineValue);
+        var currentTime = _clip.StartDate.AddSeconds(_timelineValue);
         return currentTime.ToString(TimeFormats.TimePattern(TimeFormat));
     }
 
@@ -22,97 +21,35 @@ public partial class ClipViewer
     {
         _isScrubbing = true;
         _wasPlayingBeforeScrub = _isPlaying;
-        await TogglePlayingAsync(false);
-
-        await AwaitUiUpdate();
-        await ScrubToSliderTime();
+        await SetPlayingAsync(false);
     }
 
     private async Task TimelineSliderPointerUp()
     {
-        await ScrubToSliderTime();
         _isScrubbing = false;
-
-        if (!_isPlaying && _wasPlayingBeforeScrub)
+        var resume = _wasPlayingBeforeScrub && _timelineValue < _timelineMaxSeconds - 0.05; // at the end, play starts over
+        _wasPlayingBeforeScrub = false;
+        if (resume)
         {
-            await TogglePlayingAsync(true);
+            await SetPlayingAsync(true);
         }
     }
-
-    private static readonly string[] SliderNavigationKeys =
-        { "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown" };
 
     /// <summary>
-    /// Keyboard changes the bound value without any pointer event, and the debounced seek is only armed
-    /// while <see cref="_isScrubbing"/> is set — so without this the thumb moves and the video never
-    /// follows. Mirrors <see cref="TimelineSliderPointerUp"/> for the keys the range input handles.
+    /// Mouse, touch and keyboard all arrive here. The slider also echoes the values the player reports,
+    /// which are no request to seek.
     /// </summary>
-    private async Task TimelineSliderKeyUp(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs e)
-    {
-        if (!SliderNavigationKeys.Contains(e.Key))
-        {
-            return;
-        }
+    private Task TimelineSliderChanged(double value)
+        => value == _timelineValue ? Task.CompletedTask : SeekAsync(value);
 
-        _isScrubbing = true;
-        await ScrubToSliderTime();
-        _isScrubbing = false;
-    }
-
-    private async Task ScrubToSliderTime()
-    {
-        _setVideoTimeDebounceTimer.Enabled = false;
-
-        if (!_isScrubbing)
-        {
-            return;
-        }
-
-        try
-        {
-            var scrubToDate = _clip.StartDate.AddSeconds(TimelineValue);
-            var segment = _clip.SegmentAtDate(scrubToDate)
-                ?? _clip.Segments.Where(s => s.StartDate > scrubToDate).MinBy(s => s.StartDate);
-
-            if (segment == null)
-            {
-                return;
-            }
-
-            if (segment != _currentSegment)
-            {
-                _currentSegment = segment;
-                if (!await SetCurrentSegmentVideosAsync())
-                {
-                    return;
-                }
-            }
-
-            var secondsIntoSegment = (scrubToDate - segment.StartDate).TotalSeconds;
-            _minimapDiscontinuityPending = true;
-            await ExecuteOnPlayers(async player => await player.SetTimeAsync(secondsIntoSegment));
-        }
-        catch
-        {
-            // occasionally triggered when players reset during scrubbing
-        }
-    }
-
-    private async void JumpToEventMarker()
+    private async Task JumpToEventMarker()
     {
         if (_clip?.Event?.Timestamp == null)
         {
             return;
         }
 
-        var eventTimeSeconds = (_clip.Event.Timestamp - _clip.StartDate).TotalSeconds - 5;
-        eventTimeSeconds = Math.Max(eventTimeSeconds, 0);
-
-        _isScrubbing = true;
-        TimelineValue = eventTimeSeconds;
-        await ScrubToSliderTime();
-        _isScrubbing = false;
-
-        await TogglePlayingAsync(true);
+        await SeekAsync((_clip.Event.Timestamp - _clip.StartDate).TotalSeconds - 5);
+        await SetPlayingAsync(true);
     }
 }

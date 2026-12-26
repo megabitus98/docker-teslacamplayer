@@ -36,7 +36,7 @@ public class UpdateCheckService : IUpdateCheckService
         {
             if (_cached == null || DateTime.UtcNow - _cachedAtUtc >= CacheDuration)
             {
-                _cached = await FetchAsync(cancellationToken);
+                _cached = await FetchAsync();
                 _cachedAtUtc = DateTime.UtcNow;
             }
 
@@ -48,13 +48,13 @@ public class UpdateCheckService : IUpdateCheckService
         }
     }
 
-    private async Task<UpdateCheckResult> FetchAsync(CancellationToken cancellationToken)
+    private async Task<UpdateCheckResult> FetchAsync()
     {
         try
         {
             var client = _httpClientFactory.CreateClient("github");
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            // Not cancelled with the request: the answer is for everybody, and a closed page does not mean offline.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
             var json = await client.GetStringAsync(ReleasesUrl, cts.Token);
             var release = JObject.Parse(json);

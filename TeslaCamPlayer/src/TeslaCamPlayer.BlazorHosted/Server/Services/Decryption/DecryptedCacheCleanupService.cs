@@ -1,4 +1,5 @@
 using Serilog;
+using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
 
 namespace TeslaCamPlayer.BlazorHosted.Server.Services.Decryption;
@@ -21,12 +22,22 @@ public sealed class DecryptedCacheCleanupService : PeriodicFileCleanupService
     {
         var settings = _settingsProvider.Settings;
         var cacheDir = settings.DecryptedCachePath;
-        if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
+        var clipsRoot = settings.ClipsRootPath;
+        if (string.IsNullOrWhiteSpace(clipsRoot) || string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
             return;
+
+        if (PathSafety.IsUnder(Path.GetFullPath(cacheDir), clipsRoot))
+        {
+            Log.Warning("The decrypted cache {CachePath} contains the clips folder; its size is not limited.", cacheDir);
+            return;
+        }
 
         var capBytes = (long)Math.Max(1, settings.DecryptedCacheMaxGb) * 1024L * 1024L * 1024L;
 
-        var files = Directory.EnumerateFiles(cacheDir, "*", SearchOption.AllDirectories)
+        // The folder may hold the user's own files as well, or a link to the clips.
+        var searchOptions = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        var files = Directory.EnumerateFiles(cacheDir, "*.mp4*", searchOptions)
+            .Where(path => ClipDecryptionService.CachedFileName().IsMatch(Path.GetFileName(path)))
             .Select(path =>
             {
                 try { return new FileInfo(path); }
@@ -35,6 +46,10 @@ public sealed class DecryptedCacheCleanupService : PeriodicFileCleanupService
             .Where(f => f is { Exists: true })
             .OrderBy(f => f!.LastAccessTimeUtc) // least-recently-used first
             .ToList();
+
+        // Only when it matters, because it reads from the clips folder, whose disks may be asleep.
+        if (files.Sum(f => f!.Length) > capBytes)
+            files = files.Where(f => ClipDecryptionService.IsDecryptedCopy(f!.FullName, cacheDir, clipsRoot)).ToList();
 
         var total = files.Sum(f => f!.Length);
         if (total <= capBytes)

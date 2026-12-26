@@ -69,11 +69,10 @@
   }
 
   function normalizeTelemetry(raw, opts) {
-    const speedMps = pickNumber(raw, ["vehicleSpeedMps", "vehicle_speed_mps", "speed_mps"], 0);
+    const speedMps = Math.abs(pickNumber(raw, ["vehicleSpeedMps", "vehicle_speed_mps", "speed_mps"], 0)); // negative in reverse
     const speedMph = speedMps * 2.23694;
 
-    let throttleRaw = pickNumber(raw, ["acceleratorPedalPosition", "accelerator_pedal_position"], 0);
-    if (throttleRaw <= 1.2) throttleRaw *= 100; // Some payloads report 0-1 range
+    const throttlePct = pickNumber(raw, ["acceleratorPedalPosition", "accelerator_pedal_position"], 0);
 
     const gearRaw = raw?.gear_state ?? raw?.gearState;
     let gear = null;
@@ -111,7 +110,7 @@
       left: pickBool(raw, ["blinker_on_left", "blinkerOnLeft"]),
       right: pickBool(raw, ["blinker_on_right", "blinkerOnRight"]),
       brake: pickBool(raw, ["brake_applied", "brakeApplied"]),
-      throttlePct: clamp(throttleRaw, 0, opts.maxThrottlePct),
+      throttlePct: clamp(throttlePct, 0, opts.maxThrottlePct),
       autopilotState,
       gear: gear ?? "—",
       latitude: pickNumber(raw, ["latitude_deg", "latitudeDeg"], null),
@@ -477,17 +476,7 @@
     };
   }
 
-  function rafLoop(fn) {
-    let stop = false;
-    (function tick() {
-      if (stop) return;
-      fn();
-      requestAnimationFrame(tick);
-    })();
-    return () => (stop = true);
-  }
-
-  function mount({ videoEl, getTelemetry, useMph }) {
+  function mount({ videoEl, useMph }) {
     injectStyles();
     const container = videoEl || videoEl?.parentElement || document.body;
     if (getComputedStyle(container).position === "static") {
@@ -504,32 +493,56 @@
     hud.root.classList.add("sei-hud-hidden");
     container.appendChild(hud.root);
 
-    let hasTelemetry = false;
     let steerTargetDeg = 0;
     let steerDisplayDeg = 0;
     let steerInitialized = false;
-    let lastFrameTs = performance.now();
-    let lastTargetChangeTs = performance.now();
+    let steerFrame = 0;
+    let lastFrameTs = 0;
+    let lastTargetChangeTs = 0;
 
-    const stop = rafLoop(() => {
+    // Setting the same text again still makes the browser lay out and blur the HUD again, over the video.
+    const written = {};
+    const write = (name, value, apply) => {
+      if (written[name] !== value) {
+        written[name] = value;
+        apply(value);
+      }
+    };
+
+    function drawWheel() {
+      write("steer", steerDisplayDeg, (deg) => (hud.wheelSvg.style.transform = `rotate(${deg}deg)`));
+    }
+
+    function turnWheel() {
       const now = performance.now();
-      const dt = now - lastFrameTs;
+      const smoothing = 1 - Math.exp(-Math.max(0, now - lastFrameTs) / 110); // easing factor tuned for quick catch-up
       lastFrameTs = now;
-
-      const telemetry = typeof getTelemetry === "function" ? getTelemetry() : null;
-      const hasData = telemetry != null;
-      if (hasTelemetry !== hasData) {
-        hud.root.classList.toggle("sei-hud-hidden", !hasData);
-        hasTelemetry = hasData;
+      steerDisplayDeg += (steerTargetDeg - steerDisplayDeg) * smoothing;
+      if (now - lastTargetChangeTs > 500) {
+        steerDisplayDeg = steerTargetDeg; // snap if we're still behind after half a second
       }
-      if (!hasData) {
+      drawWheel();
+      steerFrame = steerDisplayDeg === steerTargetDeg ? 0 : requestAnimationFrame(turnWheel);
+    }
+
+    function stopWheel() {
+      cancelAnimationFrame(steerFrame);
+      steerFrame = 0;
+    }
+
+    /** Shows the telemetry of one video frame, or hides the HUD when there is none. */
+    function update(telemetry) {
+      hud.root.classList.toggle("sei-hud-hidden", telemetry == null);
+      if (telemetry == null) {
+        stopWheel();
         steerInitialized = false;
+        return;
       }
 
-      const t = normalizeTelemetry(telemetry || {}, opts);
+      const t = normalizeTelemetry(telemetry, opts);
 
       // Speed
-      hud.speedVal.textContent = Math.round(Math.max(0, t.speed || 0));
+      write("speed", Math.round(t.speed), (speed) => (hud.speedVal.textContent = speed));
 
       // Blinkers - simple active state toggle
       hud.leftSig.classList.toggle("active", t.left);
@@ -541,27 +554,23 @@
         steerTargetDeg = steerLimited;
         steerDisplayDeg = steerLimited;
         steerInitialized = true;
-        lastTargetChangeTs = now;
-      } else {
-        if (steerLimited !== steerTargetDeg) {
-          steerTargetDeg = steerLimited;
-          lastTargetChangeTs = now;
-        }
-        const smoothing = 1 - Math.exp(-Math.max(0, dt) / 110); // easing factor tuned for quick catch-up
-        steerDisplayDeg += (steerTargetDeg - steerDisplayDeg) * smoothing;
-        if (now - lastTargetChangeTs > 500) {
-          steerDisplayDeg = steerTargetDeg; // snap if we're still behind after half a second
+        drawWheel();
+      } else if (steerLimited !== steerTargetDeg) {
+        steerTargetDeg = steerLimited;
+        lastTargetChangeTs = performance.now();
+        if (!steerFrame) {
+          lastFrameTs = lastTargetChangeTs;
+          steerFrame = requestAnimationFrame(turnWheel);
         }
       }
-      hud.wheelSvg.style.transform = `rotate(${steerDisplayDeg}deg)`;
 
       // Pedal fills - CSS variables for height
       const throttlePct = clamp(t.throttlePct ?? 0, 0, DEFAULTS.maxThrottlePct);
-      hud.throttlePedal.style.setProperty("--fill", `${throttlePct}%`);
-      hud.brakePedal.style.setProperty("--fill", t.brake ? "100%" : "0%");
+      write("throttle", `${throttlePct}%`, (fill) => hud.throttlePedal.style.setProperty("--fill", fill));
+      write("brake", t.brake ? "100%" : "0%", (fill) => hud.brakePedal.style.setProperty("--fill", fill));
 
       // Gear
-      hud.gear.textContent = t.gear || "—";
+      write("gear", t.gear || "—", (gear) => (hud.gear.textContent = gear));
 
       // Autopilot/Cruise indicator on steering wheel
       const autopilotState = (t.autopilotState || "NONE").toUpperCase();
@@ -569,11 +578,12 @@
       const isAutopilot = autopilotState === "AUTOSTEER" || autopilotState === "SELF_DRIVING" || autopilotState === "FSD" || autopilotState === "AUTOPILOT";
       hud.wheel.classList.toggle("cruise", isCruise);
       hud.wheel.classList.toggle("autopilot", isAutopilot);
-    });
+    }
 
     return {
+      update,
       unmount() {
-        stop();
+        stopWheel();
         hud.root.remove();
       }
     };

@@ -10,7 +10,8 @@ public interface ITeslaAuthService
     /// <summary>
     /// Returns a valid dashcam access token, refreshing when near expiry (single-flight).
     /// Throws <see cref="TeslaNotConnectedException"/> when no token is configured and
-    /// <see cref="TeslaRefreshFailedException"/> when the refresh is rejected.
+    /// <see cref="TeslaRefreshFailedException"/> when the user has to log in again. Any other exception is a
+    /// problem that may pass, such as an outage or a full disk, with a message for the user.
     /// </summary>
     Task<string> GetAccessTokenAsync(bool forceRefresh = false, CancellationToken cancellationToken = default);
 

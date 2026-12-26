@@ -29,6 +29,21 @@ public class FfmpegCapabilitiesService : IFfmpegCapabilities
         return ExportEncoder.Software;
     }
 
+    /// <summary>
+    /// Encodes three frames of the smallest size the export dialog offers. Recent GPUs refuse much smaller ones.
+    /// </summary>
+    public static IReadOnlyList<string> ProbeArguments(string encoder)
+    {
+        var suffix = ExportEncoder.FilterSuffix(encoder);
+        string[] filter = suffix.Length > 0 ? ["-vf", suffix.TrimStart(',')] : [];
+        return
+        [
+            "-hide_banner", "-v", "error", .. ExportEncoder.GlobalArgs(encoder),
+            "-f", "lavfi", "-i", "color=black:size=1280x720:rate=30", .. filter,
+            "-frames:v", "3", "-c:v", encoder, "-f", "null", "-"
+        ];
+    }
+
     private static bool ProbeEncoder(string encoder)
     {
         try
@@ -41,42 +56,26 @@ public class FfmpegCapabilitiesService : IFfmpegCapabilities
                 CreateNoWindow = true
             };
 
-            psi.ArgumentList.Add("-hide_banner");
-            psi.ArgumentList.Add("-v");
-            psi.ArgumentList.Add("error");
-            foreach (var a in ExportEncoder.GlobalArgs(encoder))
+            foreach (var a in ProbeArguments(encoder))
                 psi.ArgumentList.Add(a);
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("lavfi");
-            psi.ArgumentList.Add("-i");
-            psi.ArgumentList.Add("color=black:size=64x64:rate=30");
-            var suffix = ExportEncoder.FilterSuffix(encoder);
-            if (suffix.Length > 0)
-            {
-                psi.ArgumentList.Add("-vf");
-                psi.ArgumentList.Add(suffix.TrimStart(','));
-            }
-            psi.ArgumentList.Add("-frames:v");
-            psi.ArgumentList.Add("3");
-            psi.ArgumentList.Add("-c:v");
-            psi.ArgumentList.Add(encoder);
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add("null");
-            psi.ArgumentList.Add("-");
 
             using var proc = Process.Start(psi);
             if (proc == null)
                 return false;
 
             proc.StandardOutput.ReadToEnd();
-            proc.StandardError.ReadToEnd();
+            var errors = proc.StandardError.ReadToEnd();
             if (!proc.WaitForExit(10_000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 return false;
             }
 
-            return proc.ExitCode == 0;
+            if (proc.ExitCode == 0)
+                return true;
+
+            Log.Information("Export encoder {Encoder} does not work here: {Reason}", encoder, errors.Trim().ReplaceLineEndings(" | "));
+            return false;
         }
         catch
         {

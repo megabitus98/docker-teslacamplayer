@@ -56,7 +56,6 @@ public partial class ClipViewer
         _pendingFullscreenStartRect = startRect;
         try { await JsRuntime.InvokeVoidAsync("registerEscHandler", _objRef); } catch { }
         await InvokeAsync(StateHasChanged);
-        await AwaitUiUpdate();
 
         if (_tileLookup.TryGetValue(tile, out var definition))
         {
@@ -77,6 +76,7 @@ public partial class ClipViewer
         _isFullscreenPending = false;
         _pendingFullscreenStartRect = null;
         await InvokeAsync(StateHasChanged);
+        await UpdateVisibleCamerasAsync(_fullscreenTile);
     }
 
     private async Task ExitFullscreen()
@@ -87,6 +87,7 @@ public partial class ClipViewer
         }
 
         try { await JsRuntime.InvokeVoidAsync("unregisterEscHandler"); } catch { }
+        await UpdateVisibleCamerasAsync(); // the others catch up while the tile shrinks back
         var tileKey = _fullscreenTile.Value;
 
         if (_tileLookup.TryGetValue(tileKey, out var definition))
@@ -108,7 +109,7 @@ public partial class ClipViewer
         _fullscreenTile = null;
         _isFullscreenPending = false;
         await InvokeAsync(StateHasChanged);
-        await AwaitUiUpdate();
+        await UpdateVisibleCamerasAsync(); // entering may have ended meanwhile and hidden the others again
     }
 
     private async Task TileKeyDown(KeyboardEventArgs e, Tile tile)

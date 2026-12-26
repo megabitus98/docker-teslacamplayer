@@ -210,7 +210,7 @@ public sealed class StatusHubClient : IAsyncDisposable
             {
                 _connection = new HubConnectionBuilder()
                     .WithUrl(_navigationManager.ToAbsoluteUri("/hubs/status"))
-                    .WithAutomaticReconnect()
+                    .WithAutomaticReconnect(new KeepTrying())
                     .Build();
 
                 _connection.On<RefreshStatus>("RefreshStatusUpdated", async status =>
@@ -263,11 +263,19 @@ public sealed class StatusHubClient : IAsyncDisposable
                 };
             }
 
-            if (_connection.State != HubConnectionState.Connected)
+            // While it reconnects by itself it cannot be started, and subscribes again when it is back.
+            if (_connection.State == HubConnectionState.Disconnected)
             {
-                await _connection.StartAsync(cancellationToken);
-                _logger.LogInformation("StatusHub connected. ConnectionId={ConnectionId}", _connection.ConnectionId);
-                await ResubscribeAsync();
+                try
+                {
+                    await _connection.StartAsync(cancellationToken);
+                    _logger.LogInformation("StatusHub connected. ConnectionId={ConnectionId}", _connection.ConnectionId);
+                    await ResubscribeAsync();
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested) // a timeout throws "canceled" as well
+                {
+                    _logger.LogWarning(ex, "StatusHub unavailable: no live progress.");
+                }
             }
 
             return _connection;
@@ -386,6 +394,13 @@ public sealed class StatusHubClient : IAsyncDisposable
         }
 
         _connectionGate.Dispose();
+    }
+
+    // The default gives up after 42 seconds, less than a NAS needs to restart.
+    private sealed class KeepTrying : IRetryPolicy
+    {
+        public TimeSpan? NextRetryDelay(RetryContext context)
+            => TimeSpan.FromSeconds(Math.Min(2 * context.PreviousRetryCount, 10));
     }
 
     private sealed class Subscription : IDisposable

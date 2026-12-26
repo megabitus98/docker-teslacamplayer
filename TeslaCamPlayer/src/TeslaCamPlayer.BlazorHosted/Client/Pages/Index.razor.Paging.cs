@@ -17,9 +17,14 @@ public partial class Index
     private const int EventItemHeight = 88;
 
     private int _totalClipCount;
+    private bool _listWasEmpty; // for any of the requests since the last reload
     private bool _isInitialLoading = true;
+    private bool _hasShownRows;
 
-    private HashSet<DateTime> _eventDates = new();
+    // Null until it is loaded: then no day is disabled yet
+    private HashSet<DateTime> _eventDates;
+    private DateTime _lastMonthTurnUtc;
+    private bool _calendarBehindList;
 
     private ElementReference _eventsList;
 
@@ -27,28 +32,15 @@ public partial class Index
     {
         try
         {
-            var types = GetSelectedClipTypes();
-            var typesQuery = types.Length > 0 ? string.Join("&", types.Select(t => $"types={t}")) : "";
-            var url = $"Api/GetClipsPaged?skip={request.StartIndex}&take={request.Count}";
-            if (!string.IsNullOrEmpty(typesQuery))
+            if (_loadedClips.Count > 0)
             {
-                url += "&" + typesQuery;
+                // Dragging the scrollbar passes hundreds of rows. Only those where it stops are worth a
+                // request; the others are cancelled in the meantime.
+                await Task.Delay(80, request.CancellationToken);
             }
 
-            var response = await HttpClient.GetFromNewtonsoftJsonAsync<ClipPagedResponse>(url);
-
-            if (response == null)
-            {
-                return new ItemsProviderResult<Clip>(Array.Empty<Clip>(), 0);
-            }
-
+            var response = await LoadPageAsync(request.StartIndex, request.Count, request.CancellationToken);
             _totalClipCount = response.TotalCount;
-
-            // Cache loaded clips for scroll position calculation
-            for (int i = 0; i < response.Items.Length; i++)
-            {
-                _loadedClips[request.StartIndex + i] = response.Items[i];
-            }
 
             // Resync _activeClip to the new instance if it appears in this batch,
             // so that reference-equality code (scroll, navigation) stays correct after a refresh.
@@ -59,13 +51,16 @@ public partial class Index
                     _activeClip = refreshed;
             }
 
-            // Set first clip as active if none selected
-            if (_activeClip == null && response.Items.Length > 0 && request.StartIndex == 0)
+            if (_calendarBehindList)
             {
-                await InvokeAsync(async () =>
-                {
-                    await SetActiveClip(response.Items[0]);
-                });
+                _calendarBehindList = false;
+                EventListScrolled();
+            }
+
+            if (!_hasShownRows && request.Count > 0)
+            {
+                _hasShownRows = true;
+                _ = ShowActiveRowAsync();
             }
 
             return new ItemsProviderResult<Clip>(response.Items, response.TotalCount);
@@ -76,63 +71,100 @@ public partial class Index
         }
         catch
         {
+            _ = ReloadAfterFailureAsync();
             return new ItemsProviderResult<Clip>(Array.Empty<Clip>(), _totalClipCount);
         }
     }
 
-    private ClipType[] GetSelectedClipTypes()
+    private async Task<ClipPagedResponse> LoadPageAsync(
+        int skip,
+        int take,
+        CancellationToken cancellationToken = default,
+        DateTime? fromDate = null)
     {
-        var types = new List<ClipType>();
+        if (!_eventFilter.SelectedKinds().Any())
+            return new ClipPagedResponse(); // nothing is ticked, and a request without kinds means all of them
 
-        if (_eventFilter.Recent)
-            types.Add(ClipType.Recent);
-        if (_eventFilter.DashcamHonk || _eventFilter.DashcamSaved || _eventFilter.DashcamOther)
-            types.Add(ClipType.Saved);
-        if (_eventFilter.SentryObjectDetection || _eventFilter.SentryAccelerationDetection || _eventFilter.SentryOther)
-            types.Add(ClipType.Sentry);
+        var url = $"Api/GetClipsPaged?skip={skip}&take={take}{FilterQuery()}";
+        if (fromDate.HasValue)
+        {
+            url += $"&fromDate={fromDate:O}";
+        }
 
-        // If all or none are selected, return empty (no filter)
-        if (types.Count == 0 || types.Count == 3)
-            return Array.Empty<ClipType>();
+        var response = await HttpClient.GetFromNewtonsoftJsonAsync<ClipPagedResponse>(url, cancellationToken) ?? new ClipPagedResponse();
 
-        return types.ToArray();
+        // Row numbers of the whole list, for the scroll position and Previous/Next
+        for (var i = 0; i < response.Items.Length && fromDate == null; i++)
+        {
+            _loadedClips[skip + i] = response.Items[i];
+        }
+
+        if (fromDate == null)
+            _listWasEmpty |= response.TotalCount == 0;
+
+        return response;
+    }
+
+    private int? LoadedIndexOf(Clip clip)
+    {
+        foreach (var (index, loaded) in _loadedClips)
+        {
+            if (loaded.DirectoryPath == clip.DirectoryPath)
+                return index;
+        }
+
+        return null;
+    }
+
+    /// <summary>The row with this number, from the server when it is not loaded. Null when the list has none.</summary>
+    private async Task<Clip> GetRowAsync(int index)
+    {
+        if (index >= 0 && !_loadedClips.ContainsKey(index))
+            await LoadPageAsync(index, 1);
+
+        return _loadedClips.GetValueOrDefault(index);
+    }
+
+    /// <summary>"&amp;kinds=..." for each ticked box, or nothing when all of them are ticked.</summary>
+    private string FilterQuery()
+    {
+        var kinds = _eventFilter.SelectedKinds().ToArray();
+        return kinds.Length == Enum.GetValues<EventKind>().Length ? "" : string.Concat(kinds.Select(kind => $"&kinds={kind}"));
     }
 
     private async Task InitializeClipsAsync()
     {
-        _isInitialLoading = true;
-        _setDatePickerInitialDate = false;
-        _loadedClips.Clear();
-
-        await LoadAvailableDatesAsync();
-
+        // Shows the list, which loads itself, and the calendar. The dates only say which days to disable.
         _isInitialLoading = false;
-        await InvokeAsync(StateHasChanged);
+        StateHasChanged();
+
+        await Task.Yield(); // opening an event needs the rendered page
+        _ = KeepEventOpenAsync(); // may ask the user something, or take minutes for an encrypted event
+        await LoadAvailableDatesAsync();
+        StateHasChanged();
     }
 
     private async Task LoadAvailableDatesAsync()
     {
         try
         {
-            var types = GetSelectedClipTypes();
-            var typesQuery = types.Length > 0 ? string.Join("&", types.Select(t => $"types={t}")) : "";
-            var url = "Api/GetAvailableDates";
-            if (!string.IsNullOrEmpty(typesQuery))
-            {
-                url += "?" + typesQuery;
-            }
-
-            var dates = await HttpClient.GetFromNewtonsoftJsonAsync<DateTime[]>(url);
+            var dates = _eventFilter.SelectedKinds().Any()
+                ? await HttpClient.GetFromNewtonsoftJsonAsync<DateTime[]>("Api/GetAvailableDates?" + FilterQuery().TrimStart('&'))
+                : null;
             _eventDates = dates?.ToHashSet() ?? new HashSet<DateTime>();
         }
         catch
         {
-            _eventDates = new HashSet<DateTime>();
+            _ = ReloadAfterFailureAsync(); // until then the days stay as they were known
         }
     }
 
+    /// <summary>The day an event is listed under. The list goes by its last minute, which can be after midnight.</summary>
+    private static DateTime CalendarDay(Clip clip)
+        => clip.Segments[^1].StartDate.Date;
+
     private bool IsDateDisabledFunc(DateTime date)
-        => _eventDates?.Contains(date) != true;
+        => _eventDates?.Contains(date) == false;
 
     private class ScrollToOptions
     {
@@ -148,57 +180,37 @@ public partial class Index
         if (!pickedDate.HasValue || _ignoreDatePicked == pickedDate)
             return;
 
-        // Find the first loaded clip at this date (lowest index = newest event on that date in DESC list)
-        var firstClipAtDate = _loadedClips
-            .Where(kvp => kvp.Value.StartDate.Date == pickedDate)
-            .OrderBy(kvp => kvp.Key)
-            .Select(kvp => kvp.Value)
-            .FirstOrDefault();
-        if (firstClipAtDate != null)
+        try
         {
-            await SetActiveClip(firstClipAtDate);
+            // The row of the newest event that is not after this day
+            var index = await HttpClient.GetFromNewtonsoftJsonAsync<int>($"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}{FilterQuery()}");
+            if (await GetRowAsync(index) is { } clip && CalendarDay(clip) == pickedDate)
+                await OpenAndShowAsync(clip);
+        }
+        catch (HttpRequestException)
+        {
+            // Server not reachable: stay on the current event
+        }
+    }
+
+    // On a phone the list is loaded when the menu is opened for the first time, and could not scroll before.
+    private async Task ShowActiveRowAsync()
+    {
+        await Task.Delay(100); // until the rows are drawn
+        try
+        {
             await ScrollListToActiveClip();
         }
-        else
+        catch (HttpRequestException)
         {
-            // Clip not loaded yet — ask server for its index and scroll there
-            try
-            {
-                var types = GetSelectedClipTypes();
-                var typesQuery = types.Length > 0 ? string.Join("&", types.Select(t => $"types={t}")) : "";
-                var url = $"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}";
-                if (!string.IsNullOrEmpty(typesQuery))
-                    url += "&" + typesQuery;
-
-                var index = await HttpClient.GetFromNewtonsoftJsonAsync<int>(url);
-                if (index >= 0 && index < _totalClipCount)
-                {
-                    var listBoundingRect = await _eventsList.MudGetBoundingClientRectAsync();
-                    var top = (int)(index * EventItemHeight - listBoundingRect.Height / 2 + EventItemHeight / 2);
-                    await JsRuntime.InvokeVoidAsync("HTMLElement.prototype.scrollTo.call", _eventsList,
-                        new ScrollToOptions { Behavior = "smooth", Top = Math.Max(0, top) });
-                }
-            }
-            catch
-            {
-                // If the API call fails, ignore — calendar already shows the date
-            }
+            // Server not reachable: the list stays at its beginning
         }
     }
 
     private async Task ScrollListToActiveClip()
     {
-        if (_activeClip == null)
+        if (_activeClip == null || await FindActiveIndexAsync() is not { } index)
             return;
-
-        // Find index in loaded clips
-        var activePath = _activeClip?.DirectoryPath;
-        var index = _loadedClips.FirstOrDefault(kvp => kvp.Value.DirectoryPath == activePath).Key;
-        if (index == 0 && _loadedClips.Count > 0 && _loadedClips.Values.First().DirectoryPath != activePath)
-        {
-            // Active clip not found in loaded clips, can't scroll to it
-            return;
-        }
 
         var listBoundingRect = await _eventsList.MudGetBoundingClientRectAsync();
         var top = (int)(index * EventItemHeight - listBoundingRect.Height / 2 + EventItemHeight / 2);
@@ -228,8 +240,12 @@ public partial class Index
             // Try to find the clip at this index from loaded clips
             if (_loadedClips.TryGetValue(Math.Min(_totalClipCount - 1, itemIndex), out var atClip))
             {
-                _ignoreDatePicked = atClip.StartDate.Date;
-                await _datePicker.GoToDate(atClip.StartDate.Date);
+                _ignoreDatePicked = CalendarDay(atClip);
+                await _datePicker.GoToDate(CalendarDay(atClip));
+            }
+            else
+            {
+                _calendarBehindList = true; // until these rows are loaded
             }
         }
         catch
@@ -242,26 +258,31 @@ public partial class Index
         }
     }
 
-    private async Task DatePickerOnMouseWheel(WheelEventArgs e)
+    private Task DatePickerOnMouseWheel(WheelEventArgs e)
     {
         if (e.DeltaY == 0 && e.DeltaX == 0 || !_datePicker.PickerMonth.HasValue)
-            return;
+            return Task.CompletedTask;
+
+        // A mouse sends one event per notch, but a trackpad dozens for a single flick
+        if (DateTime.UtcNow - _lastMonthTurnUtc < TimeSpan.FromMilliseconds(200))
+            return Task.CompletedTask;
 
         var goToNextMonth = e.DeltaY + e.DeltaX * -1 < 0;
         var targetDate = _datePicker.PickerMonth.Value.AddMonths(goToNextMonth ? 1 : -1);
         var endOfMonth = targetDate.AddMonths(1);
 
         // Check if there are dates in the target month range using available dates
-        var hasClipsInOrAfterTargetMonth = _eventDates.Any(d => d >= targetDate);
-        var hasClipsInOrBeforeTargetMonth = _eventDates.Any(d => d <= endOfMonth);
+        var hasClipsInOrAfterTargetMonth = _eventDates?.Any(d => d >= targetDate) != false;
+        var hasClipsInOrBeforeTargetMonth = _eventDates?.Any(d => d <= endOfMonth) != false;
 
         if (goToNextMonth && !hasClipsInOrAfterTargetMonth)
-            return;
+            return Task.CompletedTask;
 
         if (!goToNextMonth && !hasClipsInOrBeforeTargetMonth)
-            return;
+            return Task.CompletedTask;
 
-        _ignoreDatePicked = targetDate;
-        await _datePicker.GoToDate(targetDate);
+        _lastMonthTurnUtc = DateTime.UtcNow;
+        _datePicker.PickerMonth = targetDate; // GoToDate would also pick the 1st
+        return Task.CompletedTask;
     }
 }

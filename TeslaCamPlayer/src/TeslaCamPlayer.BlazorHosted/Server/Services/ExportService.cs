@@ -23,18 +23,25 @@ namespace TeslaCamPlayer.BlazorHosted.Server.Services;
 
 public class ExportService : IExportService
 {
+    /// <summary>Jobs live in memory, so none of them survives a restart.</summary>
+    public const string StoppedWithTheServer = "The server was restarted, which stopped this export. Please start it again.";
+
     private readonly ISettingsProvider _settingsProvider;
     private readonly IClipsService _clipsService;
     private readonly IHubContext<StatusHub> _hubContext;
     private readonly ISeiParserService _seiParser;
     private readonly IHudRendererService _hudRenderer;
-    private readonly IMp4TimingService _mp4Timing;
     private readonly IFfmpegCapabilities _ffmpegCapabilities;
     private readonly IMinimapRouteService _minimapRouteService;
+    private readonly IHostApplicationLifetime _lifetime;
 
     private readonly ConcurrentDictionary<string, ExportStatus> _status = new();
     private readonly ConcurrentDictionary<string, string> _outputs = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _cancellations = new();
+
+    // A finished export does not change, so ffprobe looks at every file once. ponytail: deleted files stay in here
+    // until the restart, about 200 bytes each.
+    private readonly ConcurrentDictionary<(string Path, long Length, DateTime WrittenUtc), (string Location, string EventPath)> _metadata = new();
 
     private static ExportStatus CloneStatus(ExportStatus status)
         => status == null
@@ -103,24 +110,32 @@ public class ExportService : IExportService
             ErrorMessage = errorMessage
         }, reason ?? state.ToString().ToLowerInvariant());
 
+    private void SetCanceled(string jobId)
+    {
+        if (_lifetime.ApplicationStopping.IsCancellationRequested)
+            SetState(jobId, ExportState.Failed, errorMessage: StoppedWithTheServer);
+        else
+            SetState(jobId, ExportState.Canceled);
+    }
+
     public ExportService(
         ISettingsProvider settingsProvider,
         IClipsService clipsService,
         IHubContext<StatusHub> hubContext,
         ISeiParserService seiParser,
         IHudRendererService hudRenderer,
-        IMp4TimingService mp4Timing,
         IFfmpegCapabilities ffmpegCapabilities,
-        IMinimapRouteService minimapRouteService)
+        IMinimapRouteService minimapRouteService,
+        IHostApplicationLifetime lifetime)
     {
         _settingsProvider = settingsProvider;
         _clipsService = clipsService;
         _hubContext = hubContext;
         _seiParser = seiParser;
         _hudRenderer = hudRenderer;
-        _mp4Timing = mp4Timing;
         _ffmpegCapabilities = ffmpegCapabilities;
         _minimapRouteService = minimapRouteService;
+        _lifetime = lifetime;
     }
 
     public Task<string> StartExportAsync(ExportRequest request)
@@ -128,7 +143,8 @@ public class ExportService : IExportService
         var jobId = Guid.NewGuid().ToString("N");
         SetState(jobId, ExportState.Pending);
 
-        var cts = new CancellationTokenSource();
+        // A stopping server takes ffmpeg with it, which would otherwise go on without anybody waiting for the file.
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.ApplicationStopping);
         _cancellations[jobId] = cts;
 
         _ = Task.Run(async () => await RunExportAsync(jobId, request, cts.Token));
@@ -137,8 +153,22 @@ public class ExportService : IExportService
 
     public ExportStatus GetStatus(string jobId)
     {
-        return _status.TryGetValue(jobId, out var st) ? CloneStatus(st) : null;
+        if (_status.TryGetValue(jobId, out var st))
+            return CloneStatus(st);
+
+        // Unknown since the server was restarted. A file with its final name was finished before that.
+        var root = _settingsProvider.Settings.ExportRootPath;
+        var file = Directory.Exists(root) ? FilesOf(root, jobId).FirstOrDefault() : null;
+        return file == null ? null : FinishedStatus(jobId, file);
     }
+
+    private static ExportStatus FinishedStatus(string jobId, string file) => new()
+    {
+        JobId = jobId,
+        State = ExportState.Completed,
+        Percent = 100,
+        OutputUrl = BuildDownloadUrl(file)
+    };
 
     public bool TryGetOutputPath(string jobId, out string path)
     {
@@ -158,47 +188,56 @@ public class ExportService : IExportService
     // ponytail: metadata read stays sync (raw ffprobe, see TryReadExportMetadata) — Task shape kept for the interface.
     public Task<List<ExportItem>> ListExportsAsync()
     {
-        var items = new List<ExportItem>();
         var root = _settingsProvider.Settings.ExportRootPath;
         if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
-            return Task.FromResult(items);
+            return Task.FromResult(new List<ExportItem>());
 
-        foreach (var path in Directory.EnumerateFiles(root))
-        {
-            try
-            {
-                var fi = new FileInfo(path);
-                var jobId = Path.GetFileNameWithoutExtension(fi.Name);
-                // In-progress or failed ffmpeg output — never a valid download.
-                if (jobId.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var st = GetStatus(jobId) ?? new ExportStatus
-                {
-                    JobId = jobId,
-                    State = ExportState.Completed,
-                    Percent = 100
-                };
-
-                var (location, eventPath) = TryReadExportMetadata(fi.FullName);
-                items.Add(new ExportItem
-                {
-                    FileName = fi.Name,
-                    Url = BuildDownloadUrl(path),
-                    SizeBytes = fi.Length,
-                    CreatedUtc = fi.CreationTimeUtc,
-                    JobId = jobId,
-                    Status = st,
-                    Location = location,
-                    EventPath = eventPath
-                });
-            }
-            catch { }
-        }
-
-        // Sort newest first
-        items.Sort((a, b) => b.CreatedUtc.CompareTo(a.CreatedUtc));
-        return Task.FromResult(items);
+        // Newest first
+        return Task.FromResult(Directory.EnumerateFiles(root).Where(IsVideo)
+            .AsParallel().WithDegreeOfParallelism(4)
+            .Select(ToExportItem)
+            .Where(item => item != null)
+            .OrderByDescending(item => item.CreatedUtc)
+            .ToList());
     }
+
+    private ExportItem ToExportItem(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            var jobId = Path.GetFileNameWithoutExtension(fi.Name);
+            // In-progress or failed ffmpeg output — never a valid download.
+            if (jobId.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var (location, eventPath) = _metadata.GetOrAdd(
+                (fi.FullName, fi.Length, fi.LastWriteTimeUtc), file => TryReadExportMetadata(file.Path));
+            return new ExportItem
+            {
+                FileName = fi.Name,
+                Url = BuildDownloadUrl(path),
+                SizeBytes = fi.Length,
+                CreatedUtc = fi.CreationTimeUtc,
+                JobId = jobId,
+                Status = _status.TryGetValue(jobId, out var st) ? CloneStatus(st) : FinishedStatus(jobId, path),
+                Location = location,
+                EventPath = eventPath
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // The export folder can hold other files of the user: they are neither listed as exports nor deleted.
+    private static bool IsVideo(string path)
+        => Path.GetExtension(path).ToLowerInvariant() is ".mp4" or ".mov";
+
+    private static IEnumerable<string> FilesOf(string exportRoot, string jobId)
+        => Directory.EnumerateFiles(exportRoot)
+            .Where(f => IsVideo(f) && Path.GetFileNameWithoutExtension(f).Equals(jobId, StringComparison.OrdinalIgnoreCase));
 
     public bool DeleteExport(string jobId, out string error)
     {
@@ -210,9 +249,7 @@ public class ExportService : IExportService
         }
 
         // Find the export file by jobId
-        var files = Directory.EnumerateFiles(exportRoot)
-            .Where(f => Path.GetFileNameWithoutExtension(f).Equals(jobId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        var files = FilesOf(exportRoot, jobId).ToList();
 
         if (!files.Any())
         {
@@ -229,6 +266,29 @@ public class ExportService : IExportService
 
         error = null;
         return true;
+    }
+
+    /// <summary>A front file that cannot be read costs the export its telemetry for that minute, not the whole export.</summary>
+    private async Task<SeiTelemetry> ReadTelemetryAsync(string path, CancellationToken cancel)
+    {
+        try
+        {
+            return await _seiParser.ReadTelemetryAsync(path, cancel);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Error(ex, "Reading telemetry of {Path} failed", path);
+            return new SeiTelemetry([], null);
+        }
+    }
+
+    /// <summary>The names (time and camera) of the videos that an event has lost on the way to its decrypted copy.</summary>
+    public static List<string> MissingVideos(Clip recorded, Clip decrypted)
+    {
+        return Names(recorded).Except(Names(decrypted)).ToList();
+
+        static IEnumerable<string> Names(Clip clip)
+            => clip.Segments.SelectMany(segment => segment.VideoFiles).Where(file => file != null).Select(file => Path.GetFileName(file.FilePath));
     }
 
     private async Task RunExportAsync(string jobId, ExportRequest request, CancellationToken cancel)
@@ -250,8 +310,7 @@ public class ExportService : IExportService
             if (requestedIntervals.All(i => i.EndTimeUtc <= i.StartTimeUtc))
                 throw new InvalidOperationException("End time must be after start time.");
 
-            var clip = (await _clipsService.GetClipsAsync(false))
-                .FirstOrDefault(c => string.Equals(c.DirectoryPath, request.ClipDirectoryPath, StringComparison.OrdinalIgnoreCase));
+            var clip = await _clipsService.GetClipByDirectoryAsync(request.ClipDirectoryPath);
 
             if (clip == null)
                 throw new InvalidOperationException("Clip not found.");
@@ -261,9 +320,14 @@ public class ExportService : IExportService
             // clip with /config/decrypted paths and real durations, same as playback does.
             if (clip.IsEncrypted)
             {
+                var recorded = clip;
                 clip = await _clipsService.PrepareEncryptedEventAsync(clip.DirectoryPath, cancel);
                 if (clip == null)
                     throw new InvalidOperationException("Could not decrypt this event's clips for export.");
+
+                var missing = MissingVideos(recorded, clip);
+                if (missing.Count > 0)
+                    Log.Warning("Export {JobId}: {Count} video(s) could not be decrypted and are missing in it: {Files}", jobId, missing.Count, missing);
             }
 
             var locationDescription = clip.Event?.GetLocationDescription();
@@ -286,17 +350,11 @@ public class ExportService : IExportService
             if (intervals.Count == 0)
                 throw new InvalidOperationException("Selected interval is outside clip range.");
 
-            var totalSeconds = ExportInterval.TotalSeconds(intervals);
             var start = intervals[0].StartTimeUtc;
 
-            Log.Information(
-                "Export {JobId}: {IntervalCount} interval(s), {TotalSeconds:F2}s total",
-                jobId, intervals.Count, totalSeconds);
-
-            // Build per-camera chunk lists, in output order (interval, then segment). A chunk with a null
-            // path is a black filler: it keeps every camera the same length as the output even when a
-            // camera is missing from a segment or the recording has a hole, which xstack otherwise
-            // papers over by freezing that tile on its last frame.
+            // Build per-camera chunk lists. A chunk with a null path is a black filler: it keeps every
+            // camera the same length as the output even when a camera is missing from a segment or the
+            // recording has a hole, which xstack otherwise papers over by freezing that tile on its last frame.
             var camerasForChunking = request.OrderedCameras.Distinct().ToList();
             var needsFrontTelemetry = request.IncludeMinimap ||
                                       request.IncludeSeiHud ||
@@ -306,44 +364,20 @@ public class ExportService : IExportService
                 camerasForChunking.Add(Cameras.Front);
             }
 
-            var byCamera = new Dictionary<Cameras, List<Chunk>>();
-            foreach (var cam in camerasForChunking)
-            {
-                byCamera[cam] = new();
-            }
+            var byCamera = camerasForChunking.ToDictionary(
+                cam => cam,
+                cam => ExportChunkPlanner.Build(clip, intervals, cam));
 
-            for (var intervalIndex = 0; intervalIndex < intervals.Count; intervalIndex++)
-            {
-                var interval = intervals[intervalIndex];
+            // The chunks decide how long the output is, not the selection: file names have whole seconds, so in
+            // about a tenth of the minutes the footage runs a little into the next one. All cameras have the same.
+            var intervalSeconds = new double[intervals.Count];
+            foreach (var chunk in byCamera.Values.First())
+                intervalSeconds[chunk.IntervalIndex] += chunk.Duration;
+            var totalSeconds = intervalSeconds.Sum();
 
-                foreach (var cam in camerasForChunking)
-                {
-                    var cursor = interval.StartTimeUtc;
-
-                    foreach (var seg in clip.Segments)
-                    {
-                        var overlapStart = seg.StartDate > interval.StartTimeUtc ? seg.StartDate : interval.StartTimeUtc;
-                        var overlapEnd = seg.EndDate < interval.EndTimeUtc ? seg.EndDate : interval.EndTimeUtc;
-                        if (overlapEnd <= overlapStart)
-                            continue;
-
-                        var vf = CameraToFile(seg, cam);
-                        if (vf == null)
-                            continue;
-
-                        AddFillerIfGap(byCamera[cam], (overlapStart - cursor).TotalSeconds, intervalIndex);
-                        byCamera[cam].Add(new Chunk(
-                            vf.FilePath,
-                            (overlapStart - seg.StartDate).TotalSeconds,
-                            (overlapEnd - overlapStart).TotalSeconds,
-                            intervalIndex,
-                            (seg.StartDate - clip.StartDate).TotalSeconds));
-                        cursor = overlapEnd;
-                    }
-
-                    AddFillerIfGap(byCamera[cam], (interval.EndTimeUtc - cursor).TotalSeconds, intervalIndex);
-                }
-            }
+            Log.Information(
+                "Export {JobId}: {IntervalCount} interval(s), {TotalSeconds:F2}s total",
+                jobId, intervals.Count, totalSeconds);
 
             // Build ffmpeg command
             var exportDir = _settingsProvider.Settings.ExportRootPath;
@@ -384,9 +418,15 @@ public class ExportService : IExportService
                     // (no -hwaccel_output_format), so the filter graph is untouched.
                     if (!hwaccelOff)
                         AddArg(argv, "-hwaccel", "auto");
+                    // Every input has its own decoder and only one per camera is busy at a time. Left on auto, each
+                    // starts a thread per core with its own frame buffers, which costs memory and gains no speed.
+                    AddArg(argv, "-threads", "3");
                     argv.Add("-accurate_seek");
-                    AddArg(argv, "-ss", FormatTimeArg(p.Start));
-                    AddArg(argv, "-t", FormatTimeArg(p.Duration));
+                    // Seeking to 0 skips the first key frame of a file that does not begin with one
+                    if (FormatTimeArg(p.Start) is not "0" and var seek)
+                        AddArg(argv, "-ss", seek);
+                    // A little more than needed, so even a chunk shorter than a frame has one; trim cuts it.
+                    AddArg(argv, "-t", FormatTimeArg(p.Duration + 0.1));
                     AddArg(argv, "-i", p.Path);
                     inputIndexMap[(cam, i)] = globalInputIndex++;
                 }
@@ -407,18 +447,16 @@ public class ExportService : IExportService
 
             // Chip look mirroring the UI tile labels (dark pill, white text). Labels sit top-left
             // per tile: the canvas bottom corners belong to the location and timestamp overlays.
-            var labelFont = ":fontcolor=white:fontsize=20:box=1:boxcolor=black@0.55:boxborderw=8:x=12:y=12";
+            var labelFont = ":fontcolor=white:fontsize=20:box=1:boxcolor=black@0.55:boxborderw=8:x=12";
             // Trigger camera: the chip's box extends left (per-side boxborderw, ffmpeg >= 6.1) and an
             // amber dot is drawn inside it — the export twin of the UI's amber dot. drawbox, not a
             // '●' glyph: ffmpeg 6.1's drawtext drops trailing glyphs when the text contains
             // multi-byte UTF-8 (and strips leading spaces).
-            var triggerLabelFont = ":fontcolor=white:fontsize=20:box=1:boxcolor=black@0.55:boxborderw=8|8|8|30:x=42:y=12";
+            var triggerLabelFont = ":fontcolor=white:fontsize=20:box=1:boxcolor=black@0.55:boxborderw=8|8|8|30:x=42";
             var triggerCam = clip.Event.TriggerTileCamera();
+            // Stands for the height of the HUD, which is known after the telemetry has been read: a parked car has none.
+            const string hudBottom = "HUD_BOTTOM";
 
-            // Each chunk is normalised to the cell size before concat, so a black filler splices in
-            // cleanly next to real footage. (Scaling per chunk instead of once after concat costs the
-            // same pixels — the concat inputs just have to agree on size, SAR, rate and pixel format.)
-            const string chunkFormat = ",setsar=1,format=yuv420p";
             foreach (var cam in request.OrderedCameras)
             {
                 var parts = byCamera[cam];
@@ -428,56 +466,35 @@ public class ExportService : IExportService
                 // letterbox bars — the export twin of the UI's inside-the-frame labels.
                 var rawLabel = CameraLabel(cam);
                 var baseLabel = EscapeDrawText(rawLabel);
+                // Next to the HUD the label moves below it, unless the bar above the picture is high enough already.
+                var isNextToHud = gridLayout.IsLabelInHudColumns(camOutputs.Count, cols);
+                string LabelTop(string pictureHeight)
+                    => isNextToHud ? $"max(12,{hudBottom}+11-({cellH}-{pictureHeight})/2)" : "12";
                 var labelDraw = !request.IncludeCameraLabels
                     ? ""
                     : cam == triggerCam
-                        ? $",drawtext=text='{baseLabel}'{triggerLabelFont}{TriggerMarker(rawLabel)}"
-                        : $",drawtext=text='{baseLabel}'{labelFont}";
+                        ? $",drawtext=text='{baseLabel}'{triggerLabelFont}:y='{LabelTop("h")}'{TriggerMarker(rawLabel, LabelTop("ih"))}"
+                        : $",drawtext=text='{baseLabel}'{labelFont}:y='{LabelTop("h")}'";
 
+                var frames = ExportTiming.ChunkFrames(parts.Select(part => part.Duration));
                 for (int i = 0; i < parts.Count; i++)
                 {
-                    var label = $"[{cam}_p{i}]";
-                    if (parts[i].IsFiller)
-                    {
-                        // Filler is already cell-sized; the label lands at the cell corner instead.
-                        filter.Append($"color=c=black:size={cellW}x{cellH}:rate=30:duration={FormatTimeArg(parts[i].Duration)}{labelDraw}{chunkFormat}");
-                    }
-                    else
-                    {
-                        // -ss/-t lands on frame boundaries and can overshoot by a frame; trim pins the
-                        // chunk to its exact length so the interval seams (and the timestamp windows
-                        // gated on them) don't drift.
-                        filter.Append($"[{inputIndexMap[(cam, i)]}:v]")
-                              .Append($"scale={cellW}:{cellH}:force_original_aspect_ratio=decrease{labelDraw},pad={cellW}:{cellH}:(ow-iw)/2:(oh-ih)/2{chunkFormat},fps=30")
-                              .Append($",trim=duration={FormatTimeArg(parts[i].Duration)},setpts=PTS-STARTPTS");
-                    }
+                    if (frames[i] == 0)
+                        continue;
 
-                    filter.Append(label).Append(';');
+                    var label = $"[{cam}_p{i}]";
+                    var input = parts[i].IsFiller ? "" : $"[{inputIndexMap[(cam, i)]}:v]";
+                    filter.Append(ExportChunkPlanner.CellFilter(parts[i], frames[i], input, cellW, cellH, labelDraw))
+                          .Append(label)
+                          .Append(';');
                     partLabels.Add(label);
                 }
 
-                // No chunks at all means the camera was absent for the whole selection.
                 if (partLabels.Count == 0)
-                {
-                    var blackLabel = $"[{cam}_p0]";
-                    filter.Append($"color=c=black:size={cellW}x{cellH}:rate=30:duration={FormatTimeArg(totalSeconds)}{chunkFormat}")
-                          .Append(blackLabel)
-                          .Append(';');
-                    partLabels.Add(blackLabel);
-                }
+                    throw new InvalidOperationException("The selection is shorter than one video frame.");
 
                 var concatOut = $"[{cam}_concat]";
-                if (partLabels.Count == 1)
-                {
-                    filter.Append(partLabels[0]).Append("setpts=PTS-STARTPTS").Append(concatOut).Append(';');
-                }
-                else
-                {
-                    filter.Append(string.Join(string.Empty, partLabels))
-                          .Append($"concat=n={partLabels.Count}:v=1:a=0")
-                          .Append(concatOut)
-                          .Append(';');
-                }
+                filter.Append(ExportChunkPlanner.JoinFilter(partLabels)).Append(concatOut).Append(';');
 
                 camOutputs.Add(concatOut);
             }
@@ -485,18 +502,9 @@ public class ExportService : IExportService
             // xstack layout positions
             if (camOutputs.Count > 1)
             {
-                var layouts = new List<string>();
-                for (int i = 0; i < camOutputs.Count; i++)
-                {
-                    int r = i / cols;
-                    int c = i % cols;
-                    int x = c * cellW;
-                    int y = r * cellH;
-                    layouts.Add($"{x}_{y}");
-                }
-
                 filter.Append(string.Join(string.Empty, camOutputs))
-                      .Append($"xstack=inputs={camOutputs.Count}:layout={string.Join('|', layouts)}[stacked_tmp]");
+                      .Append(gridLayout.StackFilter(camOutputs.Count, cols))
+                      .Append("[stacked_tmp]");
             }
             else
             {
@@ -512,10 +520,10 @@ public class ExportService : IExportService
                 stackedInput = "stacked_canvas";
             }
 
-            // Force constant frame rate for precise sync
+            // Force constant frame rate for precise sync. In this order: fps first would drop the last frame after xstack.
             filter.Append(';')
                   .Append('[').Append(stackedInput).Append(']')
-                  .Append("fps=30,setpts=N/(30*TB)")
+                  .Append("setpts=N/(30*TB),fps=30")
                   .Append("[stacked]");
 
             // Optional overlays (location bottom-left, timestamp bottom-right)
@@ -582,7 +590,7 @@ public class ExportService : IExportService
                 {
                     var interval = intervals[i];
                     var epoch = new DateTimeOffset(interval.StartTimeUtc.ToUniversalTime()).ToUnixTimeMilliseconds() / 1000.0 - offsetSeconds;
-                    var spanEnd = offsetSeconds + interval.DurationSeconds;
+                    var spanEnd = offsetSeconds + intervalSeconds[i];
                     // Overshoot the last span so a final frame landing exactly on the boundary still draws.
                     var enableEnd = i == intervals.Count - 1 ? spanEnd + 1 : spanEnd;
                     filter.Append(',')
@@ -595,6 +603,9 @@ public class ExportService : IExportService
                 finalLabel = "ts";
             }
 
+            List<HudTelemetryFrame> hudFrames = null;
+            HudRenderRequest hudRequest = null;
+
             // SEI HUD and/or location overlay with live GPS
             // Invoke HUD renderer if either SEI HUD or location overlay is requested
             Log.Information(
@@ -605,13 +616,8 @@ public class ExportService : IExportService
             {
                 Log.Information("[LOCATION DEBUG] Python HUD section entered - will attempt to render HUD/location");
 
-                const double seiFrameRate = 30.0; // HUD rendering frame rate
-                // The HUD is overlaid with shortest=1, and the video is sum(ceil(fps*chunk)) frames while a
-                // naive HUD would be ceil(fps*total) — always the shorter of the two, so it would trim the
-                // video and still exit 0. Slack of one frame per chunk makes the HUD the shorter input.
-                var maxChunks = byCamera.Values.Select(c => c.Count).DefaultIfEmpty(0).Max();
-                var exportDurationSeconds = ExportTiming.HudDurationSeconds(totalSeconds, maxChunks, seiFrameRate);
-                List<HudTelemetryFrame> hudFrames = null;
+                const double seiFrameRate = ExportTiming.FrameRate;
+                var exportDurationSeconds = ExportTiming.HudDurationSeconds(totalSeconds);
                 var hudFramesContainSei = false;
 
                 // Find front camera segment info for SEI extraction using MP4 frame timing
@@ -628,14 +634,12 @@ public class ExportService : IExportService
                         "SEI HUD sync: Processing {SegmentCount} front camera chunks using MP4 frame timing",
                         frontSegments.Count);
 
-                    // Several intervals can land on the same segment file, and neither service caches.
-                    // Both do a full-file read (the SEI one protobuf-decodes every NAL), so memoize per
-                    // job — job-scoped, so there is nothing to invalidate.
-                    var timelineCache = new Dictionary<string, Mp4FrameTimeline>(StringComparer.OrdinalIgnoreCase);
-                    var seiCache = new Dictionary<string, List<SeiMetadata>>(StringComparer.OrdinalIgnoreCase);
+                    // Several intervals can land on the same segment file, and reading its telemetry is a
+                    // full-file read, so memoize per job — job-scoped, so there is nothing to invalidate.
+                    var telemetryCache = new Dictionary<string, SeiTelemetry>(StringComparer.OrdinalIgnoreCase);
 
                     double cumulativeExportSeconds = 0;
-                    var routeResetTracker = new ExportRouteResetTracker(seiFrameRate);
+                    var routeResetTracker = new ExportRouteResetTracker();
                     ulong? lastFrameSeqNo = null;
                     double? lastLat = null, lastLon = null;
                     float? lastSpeed = null;
@@ -647,7 +651,7 @@ public class ExportService : IExportService
                     {
                         // The accumulator is the chunk's position in the concatenated output, so every exit from this
                         // body must advance it or all later telemetry lands early. finally makes that structural — a
-                        // future `continue` cannot skip it. ChunkOutputSeconds accounts for ffmpeg emitting whole frames.
+                        // future `continue` cannot skip it.
                         try
                         {
                             var resetSeconds = routeResetTracker.BeginChunk(segment.IntervalIndex);
@@ -677,29 +681,16 @@ public class ExportService : IExportService
                                 continue;
                             }
 
-                            // Extract MP4 frame timing metadata
-                            if (!timelineCache.TryGetValue(segment.Path, out var timeline))
+                            // One entry per video frame, null where the car recorded no telemetry (parked)
+                            if (!telemetryCache.TryGetValue(segment.Path, out var telemetry))
                             {
-                                timeline = await _mp4Timing.GetFrameTimelineAsync(segment.Path);
-                                timelineCache[segment.Path] = timeline;
+                                telemetry = await ReadTelemetryAsync(segment.Path, cancel);
+                                telemetryCache[segment.Path] = telemetry;
                             }
 
-                            if (timeline == null)
-                            {
-                                seiTimeline.Add((cumulativeExportSeconds, null, null, false));
-                                markNextValidRouteSampleDiscontinuous = true;
-                                Log.Warning("Failed to extract MP4 timing for {Path}, skipping SEI extraction", segment.Path);
-                                continue;
-                            }
-
-                            // Extract ALL SEI messages from this segment
-                            if (!seiCache.TryGetValue(segment.Path, out var allMessages))
-                            {
-                                allMessages = _seiParser.ExtractSeiMessages(segment.Path);
-                                seiCache[segment.Path] = allMessages;
-                            }
-
-                            if (allMessages.Count == 0)
+                            var timeline = telemetry.Timeline;
+                            var allMessages = telemetry.Frames;
+                            if (timeline == null || allMessages.Count == 0)
                             {
                                 seiTimeline.Add((cumulativeExportSeconds, null, null, false));
                                 markNextValidRouteSampleDiscontinuous = true;
@@ -707,22 +698,8 @@ public class ExportService : IExportService
                                 continue;
                             }
 
-                            // Validate timeline matches SEI message count
-                            if (timeline.FrameCount != allMessages.Count)
-                            {
-                                Log.Warning(
-                                    "MP4 frame count ({FrameCount}) != SEI message count ({SeiCount}) for {Path}. Using min for safety.",
-                                    timeline.FrameCount, allMessages.Count, segment.Path);
-
-                                // Trim SEI messages if MP4 has fewer frames
-                                if (timeline.FrameCount < allMessages.Count)
-                                {
-                                    allMessages = allMessages.GetRange(0, timeline.FrameCount);
-                                }
-                            }
-
                             var startMs = segment.Start * 1000.0;
-                            var endMs = (segment.Start + segment.Duration) * 1000.0;
+                            var endMs = (segment.Start + segment.Duration - segment.HoldSeconds) * 1000.0;
                             var startFrameIndex = timeline.FindFrameIndexForMs(startMs);
                             var endFrameIndex = timeline.FindFrameIndexForMs(endMs);
 
@@ -761,7 +738,8 @@ public class ExportService : IExportService
                                 }
 
                                 var frameStartMs = timeline.FrameStartsMs[globalFrameIndex];
-                                var exportRelativeSeconds = cumulativeExportSeconds + (Math.Max(0, frameStartMs - startMs) / 1000.0);
+                                // The first one also covers the time that a late camera holds its first frame
+                                var exportRelativeSeconds = cumulativeExportSeconds + (i == 0 ? 0 : segment.HoldSeconds) + (Math.Max(0, frameStartMs - startMs) / 1000.0);
                                 var routeSeconds = segment.EventStartSeconds.HasValue
                                     ? segment.EventStartSeconds.Value + frameStartMs / 1000.0
                                     : (double?)null;
@@ -769,8 +747,8 @@ public class ExportService : IExportService
                                     exportRelativeSeconds,
                                     segmentSeiMessages[i],
                                     routeSeconds,
-                                    markNextValidRouteSampleDiscontinuous));
-                                markNextValidRouteSampleDiscontinuous = false;
+                                    markNextValidRouteSampleDiscontinuous && segmentSeiMessages[i] != null));
+                                markNextValidRouteSampleDiscontinuous = segmentSeiMessages[i] == null;
                                 framesAdded++;
                             }
 
@@ -784,11 +762,10 @@ public class ExportService : IExportService
                             }
 
                             // Diagnostic: Check SEI continuity across segment boundaries
-                            if (segmentSeiMessages.Count > 0)
+                            var firstSei = segmentSeiMessages.Find(message => message != null);
+                            var lastSei = segmentSeiMessages.FindLast(message => message != null);
+                            if (firstSei != null)
                             {
-                                var firstSei = segmentSeiMessages[0];
-                                var lastSei = segmentSeiMessages[segmentSeiMessages.Count - 1];
-
                                 if (lastFrameSeqNo.HasValue)
                                 {
                                     var seqGap = (long)(firstSei.FrameSeqNo - lastFrameSeqNo.Value);
@@ -847,10 +824,10 @@ public class ExportService : IExportService
                                 segment.Duration,
                                 cumulativeExportSeconds,
                                 segmentSeiMessages.Count,
-                                segmentSeiMessages.Count > 0 ? segmentSeiMessages[0].FrameSeqNo : 0,
-                                segmentSeiMessages.Count > 0 ? segmentSeiMessages[segmentSeiMessages.Count - 1].FrameSeqNo : 0,
-                                segmentSeiMessages.Count > 0 ? segmentSeiMessages[0].VehicleSpeedMps : 0,
-                                segmentSeiMessages.Count > 0 ? segmentSeiMessages[segmentSeiMessages.Count - 1].VehicleSpeedMps : 0);
+                                firstSei?.FrameSeqNo ?? 0,
+                                lastSei?.FrameSeqNo ?? 0,
+                                firstSei?.VehicleSpeedMps ?? 0,
+                                lastSei?.VehicleSpeedMps ?? 0);
 
                         }
                         finally
@@ -932,7 +909,7 @@ public class ExportService : IExportService
                         eventLon?.ToString() ?? "(null)");
                 }
 
-                // Render HUD/location overlay if any frames are available
+                // Prepare the HUD/location overlay if any frames are available
                 if (hudFrames != null && hudFrames.Count > 0)
                 {
                     hudFramesDir = Path.Combine(exportDir, $"{jobId}_hud_frames");
@@ -993,59 +970,47 @@ public class ExportService : IExportService
                         "[LOCATION DEBUG] Passing to HUD renderer: streetCity={StreetCity}, lat={Lat}, lon={Lon}, renderLocationOverlay={RenderLocationOverlay}",
                         streetCity ?? "(null)", lat?.ToString() ?? "(null)", lon?.ToString() ?? "(null)", wantsLocationOverlay);
 
-                    await _hudRenderer.RenderHudFramesToDirectoryAsync(
-                        hudFrames,
-                        new HudRenderRequest
-                        {
-                            OutputDirectory = hudFramesDir,
-                            Width = outW,
-                            Height = outH,
-                            FrameRate = seiFrameRate,
-                            UseMph = useMph,
-                            RenderSeiHud = wantsSeiHud,
-                            RenderLocationOverlay = wantsLocationOverlay,
-                            AllowLocationFallback = request.IncludeMinimap,
-                            RenderMinimap = wantsMinimap,
-                            ShowMinimapCoordinates = wantsMinimap && request.IncludeMinimapCoordinates,
-                            LocationStreetCity = streetCity,
-                            FallbackLatitude = lat,
-                            FallbackLongitude = lon,
-                            RouteJsonPath = routeJsonPath
-                        },
-                        cancel);
-
-                    // Add HUD frames as FFmpeg input
-                    var hudInputIndex = globalInputIndex;
-                    AddArg(argv, "-framerate", seiFrameRate.ToString("0.##", CultureInfo.InvariantCulture));
-                    AddArg(argv, "-i", Path.Combine(hudFramesDir, "frame_%06d.png"));
-                    globalInputIndex++;
-
-                    // Prepare HUD stream with precise timing
-                    var hudSyncOut = "[hud_sync]";
-                    filter.Append(';')
-                          .Append($"[{hudInputIndex}:v]")
-                          .Append("fps=30,setpts=N/(30*TB)")
-                          .Append(hudSyncOut);
-
-                    // Overlay HUD on video using overlay filter with shortest option
-                    var hudOverlayOut = "[hud_overlay]";
-                    filter.Append(';')
-                          .Append('[').Append(finalLabel).Append(']')
-                          .Append(hudSyncOut)
-                          .Append("overlay=0:0:shortest=1:format=rgb")
-                          .Append(hudOverlayOut);
-                    finalLabel = "hud_overlay";
-
-                    Log.Information("HUD renderer output added to export {JobId} ({Count} frames)", jobId, hudFrames.Count);
+                    hudRequest = new HudRenderRequest
+                    {
+                        OutputDirectory = hudFramesDir,
+                        Width = outW,
+                        Height = outH,
+                        FrameRate = seiFrameRate,
+                        UseMph = useMph,
+                        RenderSeiHud = wantsSeiHud,
+                        RenderLocationOverlay = wantsLocationOverlay,
+                        AllowLocationFallback = request.IncludeMinimap,
+                        RenderMinimap = wantsMinimap,
+                        ShowMinimapCoordinates = wantsMinimap && request.IncludeMinimapCoordinates,
+                        LocationStreetCity = streetCity,
+                        FallbackLatitude = lat,
+                        FallbackLongitude = lon,
+                        RouteJsonPath = routeJsonPath
+                    };
                 }
             }
 
-            List<string> BuildFullArgv(string enc)
+            var showsHud = wantsSeiHud && hudFrames?.Any(frame => frame.Telemetry != null) == true;
+            filter.Replace(hudBottom, showsHud ? $"{ExportGridLayout.HudHeight}" : "0");
+
+            List<string> BuildFullArgv(string enc, HudFrameStream hud)
             {
                 var full = new List<string>(argv);
 
                 var filterText = filter.ToString();
                 var mapLabel = finalLabel;
+                if (hud != null)
+                {
+                    // The HUD frames are the last input, rendered while ffmpeg reads them.
+                    AddArg(full, "-f", "rawvideo");
+                    AddArg(full, "-pixel_format", "rgba");
+                    AddArg(full, "-video_size", $"{hud.Width}x{hud.Height}");
+                    AddArg(full, "-framerate", hudRequest.FrameRate.ToString("0.##", CultureInfo.InvariantCulture));
+                    AddArg(full, "-i", "pipe:0");
+                    filterText += ExportOverlayPlanner.HudFilter(mapLabel, globalInputIndex, hud.Regions, "hud_overlay");
+                    mapLabel = "hud_overlay";
+                }
+
                 var suffix = ExportEncoder.FilterSuffix(enc);
                 if (suffix.Length > 0)
                 {
@@ -1089,7 +1054,9 @@ public class ExportService : IExportService
                     if (request.IncludeMinimap)
                     {
                         AddArg(full, "-metadata", "copyright=© OpenMapTiles © OpenStreetMap contributors");
-                        AddArg(full, "-metadata", "comment=Map tiles from OpenFreeMap; https://www.openstreetmap.org/copyright");
+                        // ffmpeg writes no description into MOV files, so the event follows the credits there.
+                        AddArg(full, "-metadata", "comment=Map tiles from OpenFreeMap; https://www.openstreetmap.org/copyright" +
+                                                  (ext == "mov" ? $"; {eventMetadata}" : ""));
                     }
                     else
                     {
@@ -1104,12 +1071,21 @@ public class ExportService : IExportService
                 return full;
             }
 
-            async Task<int> RunFfmpegAsync(List<string> tokens)
+            async Task<int> RunAttemptAsync(string enc)
+            {
+                using var hud = hudRequest == null
+                    ? null
+                    : await _hudRenderer.StartAsync(hudFrames, hudRequest, cancel);
+                return await RunFfmpegAsync(BuildFullArgv(enc, hud), hud);
+            }
+
+            async Task<int> RunFfmpegAsync(List<string> tokens, HudFrameStream hud)
             {
                 var psi = new ProcessStartInfo("ffmpeg")
                 {
                     RedirectStandardError = true,
                     RedirectStandardOutput = true,
+                    RedirectStandardInput = hud != null,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
@@ -1165,34 +1141,56 @@ public class ExportService : IExportService
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
-                using (cancel.Register(() =>
+                void KillFfmpeg()
                 {
                     try { if (!proc.HasExited) proc.Kill(true); } catch { }
-                }))
+                }
+
+                using (cancel.Register(KillFfmpeg))
                 {
+                    try
+                    {
+                        if (hud != null)
+                        {
+                            await hud.CopyToAsync(proc.StandardInput.BaseStream, hudFrames.Count, cancel);
+                            proc.StandardInput.Close();
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        // ffmpeg closed the pipe: the video ended first, or ffmpeg failed. Its exit code tells.
+                    }
+                    catch
+                    {
+                        // Without the rest of the HUD, shortest=1 would end the video early and still exit 0.
+                        KillFfmpeg();
+                        await proc.WaitForExitAsync();
+                        throw;
+                    }
+
                     await proc.WaitForExitAsync();
                 }
 
                 return proc.ExitCode;
             }
 
-            var exitCode = await RunFfmpegAsync(BuildFullArgv(encoder));
+            var exitCode = await RunAttemptAsync(encoder);
             if (exitCode != 0 && !cancel.IsCancellationRequested && encoder != ExportEncoder.Software)
             {
                 Log.Warning("Export {JobId}: {Encoder} failed (exit {Code}), retrying with libx264", jobId, encoder, exitCode);
                 SafeDelete(tempOutputFile);
-                exitCode = await RunFfmpegAsync(BuildFullArgv(ExportEncoder.Software));
+                exitCode = await RunAttemptAsync(ExportEncoder.Software);
             }
 
             if (cancel.IsCancellationRequested)
             {
-                SetState(jobId, ExportState.Canceled);
+                SetCanceled(jobId);
                 SafeDelete(tempOutputFile);
                 return;
             }
 
             if (exitCode != 0)
-                throw new InvalidOperationException($"ffmpeg exited with {exitCode}");
+                throw new InvalidOperationException(DescribeFfmpegExit(exitCode));
 
             File.Move(tempOutputFile, outputFile, overwrite: true);
             tempOutputFile = null;
@@ -1200,6 +1198,11 @@ public class ExportService : IExportService
             var url = BuildDownloadUrl(outputFile);
             _outputs[jobId] = outputFile;
             SetState(jobId, ExportState.Completed, 100, url);
+        }
+        catch (Exception) when (cancel.IsCancellationRequested)
+        {
+            SetCanceled(jobId);
+            SafeDelete(tempOutputFile);
         }
         catch (Exception ex)
         {
@@ -1227,26 +1230,15 @@ public class ExportService : IExportService
         }
     }
 
-    /// <summary>
-    /// One piece of a camera's output timeline. A null <see cref="Path"/> is a black filler covering
-    /// output time the camera has no footage for.
-    /// </summary>
-    private sealed record Chunk(
-        string Path,
-        double Start,
-        double Duration,
-        int IntervalIndex,
-        double? EventStartSeconds)
-    {
-        public bool IsFiller => Path == null;
-    }
-
-    // Below ~1 frame a filler is not worth a lavfi source; xstack absorbs the rounding.
-    private static void AddFillerIfGap(List<Chunk> chunks, double gapSeconds, int intervalIndex)
-    {
-        if (gapSeconds > 0.02)
-            chunks.Add(new Chunk(null, 0, gapSeconds, intervalIndex, null));
-    }
+    // ffmpeg ends with its negative error number. Only the lowest byte of it arrives, except on Windows.
+    private static string DescribeFfmpegExit(int exitCode)
+        => exitCode switch
+        {
+            228 or -28 => "No space left in the export folder.",
+            // Killed by the system. ffmpeg needs about 30 MB for every recorded minute of every camera.
+            137 => "The server ran out of memory. Please export a shorter part or fewer cameras.",
+            _ => $"ffmpeg exited with {exitCode}"
+        };
 
     private static string CameraLabel(Cameras cam)
         => cam switch
@@ -1264,13 +1256,13 @@ public class ExportService : IExportService
     // drawboxes (row widths 5,7,9,11 mirrored), since no ffmpeg filter draws circles cheaply.
     // The chip is 31px tall but descenders (the 'p' in Repeater) stretch drawtext's box to
     // 35px, so the vertically-centered dot y shifts with the label text.
-    private static string TriggerMarker(string label)
+    private static string TriggerMarker(string label, string labelTop)
     {
-        var y = label.IndexOfAny(['g', 'j', 'p', 'q', 'y']) >= 0 ? 16 : 14;
-        return $",drawbox=x=21:y={y}:w=5:h=11:color=0xFF9800@1:t=fill" +
-               $",drawbox=x=20:y={y + 1}:w=7:h=9:color=0xFF9800@1:t=fill" +
-               $",drawbox=x=19:y={y + 2}:w=9:h=7:color=0xFF9800@1:t=fill" +
-               $",drawbox=x=18:y={y + 3}:w=11:h=5:color=0xFF9800@1:t=fill";
+        var y = label.IndexOfAny(['g', 'j', 'p', 'q', 'y']) >= 0 ? 4 : 2;
+        return $",drawbox=x=21:y='{labelTop}+{y}':w=5:h=11:color=0xFF9800@1:t=fill" +
+               $",drawbox=x=20:y='{labelTop}+{y + 1}':w=7:h=9:color=0xFF9800@1:t=fill" +
+               $",drawbox=x=19:y='{labelTop}+{y + 2}':w=9:h=7:color=0xFF9800@1:t=fill" +
+               $",drawbox=x=18:y='{labelTop}+{y + 3}':w=11:h=5:color=0xFF9800@1:t=fill";
     }
 
     private static string EscapeDrawText(string text)
@@ -1312,7 +1304,7 @@ public class ExportService : IExportService
         }
     }
 
-    private string BuildDownloadUrl(string outputFile)
+    private static string BuildDownloadUrl(string outputFile)
     {
         try
         {
@@ -1424,16 +1416,4 @@ public class ExportService : IExportService
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
-
-    private static VideoFile CameraToFile(ClipVideoSegment seg, Cameras cam)
-        => cam switch
-        {
-            Cameras.Front => seg.CameraFront,
-            Cameras.Back => seg.CameraBack,
-            Cameras.LeftRepeater => seg.CameraLeftRepeater,
-            Cameras.RightRepeater => seg.CameraRightRepeater,
-            Cameras.LeftBPillar => seg.CameraLeftBPillar,
-            Cameras.RightBPillar => seg.CameraRightBPillar,
-            _ => null
-        };
 }

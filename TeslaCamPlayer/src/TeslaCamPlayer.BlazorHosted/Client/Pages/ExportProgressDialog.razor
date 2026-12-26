@@ -5,7 +5,7 @@
 @using TeslaCamPlayer.BlazorHosted.Client.Services
 @implements IAsyncDisposable
 
-<MudDialog Class="pa-2" MaxWidth="MaxWidth.Small" FullWidth="true">
+<MudDialog DefaultFocus="DefaultFocus.FirstChild" Class="pa-2" MaxWidth="MaxWidth.Small" FullWidth="true">
     <DialogContent>
         <div class="mt-2">
             @if (_status == null || _status.State == ExportState.Pending)
@@ -71,13 +71,16 @@
         {
             await StatusHubClient.SubscribeToExportAsync(JobId);
             _subscribedToJob = true;
-            _status = new ExportStatus { JobId = JobId, State = ExportState.Pending };
         }
     }
 
     private async Task HandleExportStatusAsync(ExportStatus status)
     {
         if (status == null || !string.Equals(status.JobId, JobId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // The end of an export is final: after a restart the server only knows that the job is gone.
+        if (_status?.State is ExportState.Failed or ExportState.Canceled)
             return;
 
         _status = status;

@@ -1,4 +1,6 @@
 from pathlib import Path
+import re
+import subprocess
 import unittest
 
 
@@ -40,6 +42,47 @@ class WorkflowArchitectureTests(unittest.TestCase):
             "python3 -m unittest tests/test_workflow_architecture.py -v",
             text,
         )
+
+
+class PackagingTests(unittest.TestCase):
+    INIT_SCRIPT = "root/etc/s6-overlay/s6-rc.d/init-teslacamplayer-config/run"
+
+    @staticmethod
+    def read(name):
+        return (ROOT / name).read_text(encoding="utf-8")
+
+    def test_container_start_leaves_the_files_of_the_user_alone(self):
+        script = self.read(self.INIT_SCRIPT)
+        # Folders in an empty /media would hide that the share is not mounted.
+        self.assertNotIn("/media", script)
+        # EXPORT_ROOT_PATH may be a share with files of other users.
+        self.assertIn('lsiown abc:abc "$EXPORT_ROOT_PATH"', script)
+
+    def test_linux_scripts_keep_their_line_endings_in_a_windows_checkout(self):
+        for name in (self.INIT_SCRIPT, "build-linux.sh"):
+            with self.subTest(name=name):
+                attributes = subprocess.run(
+                    ["git", "check-attr", "eol", name], cwd=ROOT, capture_output=True, text=True, check=True)
+                self.assertIn("eol: lf", attributes.stdout)
+
+    def test_run_scripts_work_from_any_folder(self):
+        for name in ("build-linux.sh", ".github/workflows/release.yml"):
+            with self.subTest(name=name):
+                self.assertIn('cd "$(dirname "$0")"\n', self.read(name))
+        for name in ("build-windows.ps1", ".github/workflows/release.yml"):
+            with self.subTest(name=name):
+                self.assertIn('cd /d "%~dp0"\n', self.read(name))
+
+    def test_a_self_built_app_calls_itself_the_newest_release(self):
+        # With a higher version it never reports a new release, with a lower one it reports the one it was built from.
+        project = self.read("TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Server/TeslaCamPlayer.BlazorHosted.Server.csproj")
+        released = re.search(r"^## v(\S+)", self.read("RELEASE_NOTES.md"), re.MULTILINE).group(1)
+        self.assertIn(f"<AssemblyVersion>{released}.0</AssemblyVersion>", project)
+
+    def test_compose_file_uses_every_value_of_the_example(self):
+        for name in re.findall(r"^#? ?([A-Z_]+)=", self.read(".env.example"), re.MULTILINE):
+            with self.subTest(name=name):
+                self.assertIn("${" + name + ":-", self.read("docker-compose.yaml"))
 
 
 if __name__ == "__main__":

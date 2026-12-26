@@ -3,11 +3,13 @@ using Serilog;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Models;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
 using TeslaCamPlayer.BlazorHosted.Server.Services.Decryption;
@@ -20,7 +22,12 @@ public partial class ClipsService : IClipsService
 {
     private const string NoThumbnailImageUrl = "/img/no-thumbnail.png";
     private static readonly Regex FileNameRegex = FileNameRegexGenerated();
-    private Clip[] _cache;
+    private readonly SharedLoad<Clip[]> _library;
+
+    // event.json and thumb.png sit on the (slow) media disk, and every page of the list needs them.
+    private const int MaxConcurrentEventMetaReads = 8;
+    private readonly ConcurrentDictionary<string, (Event EventInfo, string ThumbnailUrl)> _eventMeta = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _eventMetaReads = new(MaxConcurrentEventMetaReads);
 
     private readonly ISettingsProvider _settingsProvider;
     private readonly IFfProbeService _ffProbeService;
@@ -28,11 +35,12 @@ public partial class ClipsService : IClipsService
     private readonly IRefreshProgressService _refreshProgressService;
     private readonly IClipIndexRepository _clipIndexRepository;
     private readonly IClipDecryptionService _clipDecryptionService;
+    private readonly MinimapRouteStore _routeStore;
 
     // State for background progressive refresh
     private readonly object _refreshGate = new();
-    private Task _refreshTask;
-    private RefreshMode? _pendingFullRefresh;
+    private bool _refreshRequested;
+    private bool _refreshRunning;
 
     private enum RefreshMode { Incremental, Full }
 
@@ -41,14 +49,18 @@ public partial class ClipsService : IClipsService
         IFfProbeService ffProbeService,
         IRefreshProgressService refreshProgressService,
         IClipIndexRepository clipIndexRepository,
-        IClipDecryptionService clipDecryptionService)
+        IClipDecryptionService clipDecryptionService,
+        MinimapRouteStore routeStore)
     {
         _settingsProvider = settingsProvider;
         _ffProbeService = ffProbeService;
         _refreshProgressService = refreshProgressService;
         _clipIndexRepository = clipIndexRepository;
         _clipDecryptionService = clipDecryptionService;
-        // Native MP4 mvhd parsing reads ~256 KiB from each file. On spinning-disk arrays, more
+        _routeStore = routeStore;
+        _library = new SharedLoad<Clip[]>(LoadLibraryAsync);
+        _clipIndexRepository.DatabaseReplaced += () => _ = StartRefreshAsync();
+        // Native MP4 mvhd parsing reads ~64 KiB from each file. On spinning-disk arrays, more
         // concurrent random reads cause head thrashing rather than parallelism — match
         // ProcessorCount, which empirically balances CPU-bound parse work and disk seek pressure.
         int semaphoreCount = Environment.ProcessorCount;
@@ -56,9 +68,7 @@ public partial class ClipsService : IClipsService
     }
 
     public void InvalidateCache()
-    {
-        _cache = null;
-    }
+        => _library.Invalidate();
 
     public async Task RemoveEventAsync(string eventDir)
     {
@@ -72,10 +82,11 @@ public partial class ClipsService : IClipsService
             Log.Error(ex, "Failed to remove deleted event {Path} from clip index.", eventDir);
         }
 
-        _cache = null;
+        _eventMeta.TryRemove(eventDir, out _);
+        _library.Invalidate();
     }
 
-    private async Task<Clip[]> GetCachedAsync()
+    private async Task<Clip[]> LoadLibraryAsync()
     {
         IReadOnlyList<VideoFile> stored;
         try
@@ -93,9 +104,10 @@ public partial class ClipsService : IClipsService
             return null;
         }
 
-        var cache = BuildClipCache(stored, out var prunedDirectories);
+        var cache = PruneMissingEventClips(await BuildClipCacheAsync(stored), out var prunedDirectories);
 
-        if (prunedDirectories.Length > 0)
+        // Everything gone at once is an unmounted share, not a deletion: keep the index.
+        if (prunedDirectories.Length > 0 && cache.Any(clip => clip.DirectoryPath != null))
         {
             try
             {
@@ -112,22 +124,68 @@ public partial class ClipsService : IClipsService
 
     public async Task<Clip[]> GetClipsAsync(bool refreshCache = false)
     {
-        _cache ??= await GetCachedAsync();
+        var clips = await _library.GetAsync();
 
-        // If we already have a cache and caller didn't request refresh, return fast
-        if (!refreshCache && _cache != null)
-            return _cache;
+        // Null means nothing is indexed yet, which is a reason to start as well
+        if (refreshCache || clips == null)
+            await StartRefreshAsync();
 
+        // Ensure we always return a non-null array for the first paint
+        return clips ?? Array.Empty<Clip>();
+    }
+
+    public async Task StartRefreshAsync()
+    {
         // Incremental is a fast pass that only adds files newer than the latest in the DB.
         // When the DB is empty, it has nothing to skip past — the queued full refresh handles
         // the initial population. Running both on cold start would full-refresh twice.
-        if (_cache is { Length: > 0 })
-            StartBackgroundRefreshIfNeeded(RefreshMode.Incremental);
-        StartBackgroundRefreshIfNeeded(RefreshMode.Full);
+        var isEmpty = !(await _clipIndexRepository.GetMaxStartTicksAsync()).HasValue;
+        lock (_refreshGate)
+        {
+            _refreshRequested = true;
+            if (_refreshRunning)
+                return; // the running one starts over at its end: it may have listed the files before the new ones came
 
-        // Ensure we always return a non-null array for the first paint
-        _cache ??= Array.Empty<Clip>();
-        return _cache;
+            _refreshRunning = true;
+        }
+
+        _ = Task.Run(() => RefreshUntilUpToDateAsync(isEmpty));
+    }
+
+    public async Task CompleteIndexAsync()
+    {
+        if (!await _clipIndexRepository.IsCompleteAsync() || !(await _clipIndexRepository.GetMaxStartTicksAsync()).HasValue)
+            await StartRefreshAsync();
+        else
+            await StoreEventReasonsAsync();
+    }
+
+    private async Task RefreshUntilUpToDateAsync(bool isEmpty)
+    {
+        while (true)
+        {
+            lock (_refreshGate)
+            {
+                if (!_refreshRequested)
+                {
+                    _refreshRunning = false;
+                    return;
+                }
+
+                _refreshRequested = false;
+            }
+
+            if (!isEmpty)
+                await RefreshCacheWorkerAsync(RefreshMode.Incremental);
+            await RefreshCacheWorkerAsync(RefreshMode.Full);
+            isEmpty = false;
+        }
+    }
+
+    public async Task<Clip> GetClipByDirectoryAsync(string directoryPath)
+    {
+        var indexedEvent = await _clipIndexRepository.FindEventAsync(Path.TrimEndingDirectorySeparator(directoryPath));
+        return indexedEvent == null ? null : await BuildClipAsync(indexedEvent);
     }
 
     public async Task<ClipPagedResponse> GetClipsPagedAsync(
@@ -135,10 +193,11 @@ public partial class ClipsService : IClipsService
         int take,
         ClipType[]? clipTypes = null,
         DateTime? fromDate = null,
-        DateTime? toDate = null)
+        DateTime? toDate = null,
+        EventKind[]? kinds = null)
     {
         // Get total count for pagination
-        var totalCount = await _clipIndexRepository.GetTotalEventCountAsync(clipTypes, fromDate, toDate);
+        var totalCount = await _clipIndexRepository.GetTotalEventCountAsync(clipTypes, fromDate, toDate, kinds);
 
         if (totalCount == 0)
         {
@@ -151,7 +210,7 @@ public partial class ClipsService : IClipsService
 
         // Get paginated event folders
         var eventFolders = await _clipIndexRepository.GetDistinctEventFoldersPagedAsync(
-            skip, take, clipTypes, fromDate, toDate);
+            skip, take, clipTypes, fromDate, toDate, kinds);
 
         if (eventFolders.Count == 0)
         {
@@ -162,90 +221,40 @@ public partial class ClipsService : IClipsService
             };
         }
 
-        // Load video files for those event folders
-        var folderNames = eventFolders
-            .Where(f => !string.IsNullOrEmpty(f.EventFolder))
-            .Select(f => f.EventFolder)
-            .ToList();
-
-        var videoFiles = await _clipIndexRepository.LoadVideoFilesByEventFoldersAsync(folderNames);
-
-        // Build clips from the video files
-        var clips = BuildClipsFromVideoFiles(videoFiles, eventFolders);
+        // In the order of the event folders (already sorted by latest date)
+        var clips = await Task.WhenAll(eventFolders.Select(BuildClipAsync));
 
         return new ClipPagedResponse
         {
-            Items = clips,
+            Items = clips.Where(clip => clip != null).ToArray(),
             TotalCount = totalCount
         };
     }
 
-    public async Task<DateTime[]> GetAvailableDatesAsync(ClipType[]? clipTypes = null)
+    public async Task<DateTime[]> GetAvailableDatesAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null)
     {
-        var dates = await _clipIndexRepository.GetAvailableDatesAsync(clipTypes);
+        var dates = await _clipIndexRepository.GetAvailableDatesAsync(clipTypes, kinds);
         return dates.ToArray();
     }
 
-    public async Task<int> GetClipIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null)
+    public async Task<int> GetClipIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null, EventKind[]? kinds = null)
     {
-        return await _clipIndexRepository.GetEventIndexByDateAsync(date, clipTypes);
+        return await _clipIndexRepository.GetEventIndexByDateAsync(date, clipTypes, kinds);
     }
 
-    private Clip[] BuildClipsFromVideoFiles(
-        IReadOnlyList<VideoFile> videoFiles,
-        IReadOnlyList<EventFolderInfo> eventFolders)
+    private async Task<Clip> BuildClipAsync(EventFolderInfo indexedEvent)
     {
-        if (videoFiles == null || videoFiles.Count == 0)
-        {
-            return Array.Empty<Clip>();
-        }
-
-        // Group video files by event folder
-        var videosByFolder = videoFiles
-            .GroupBy(v => v.EventFolderName, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key ?? "", g => g.ToList(), StringComparer.OrdinalIgnoreCase);
-
-        // Build clips in the order of event folders (already sorted by latest date)
-        var clips = new List<Clip>(eventFolders.Count);
-        foreach (var folderInfo in eventFolders)
-        {
-            if (string.IsNullOrEmpty(folderInfo.EventFolder))
-            {
-                continue;
-            }
-
-            if (!videosByFolder.TryGetValue(folderInfo.EventFolder, out var folderVideos) || folderVideos.Count == 0)
-            {
-                continue;
-            }
-
-            var clip = BuildClipFromEventVideos(folderVideos, folderInfo.ClipType);
-            if (clip != null)
-            {
-                clips.Add(clip);
-            }
-        }
-
-        return clips.ToArray();
+        var videoFiles = await _clipIndexRepository.LoadVideoFilesAsync(indexedEvent);
+        return videoFiles.Count == 0
+            ? null
+            : await BuildClipFromEventVideosAsync(videoFiles, indexedEvent.ClipType, indexedEvent.EventPath);
     }
 
-    private static Clip BuildClipFromEventVideos(List<VideoFile> eventVideoFiles, ClipType clipType)
+    private async Task<Clip> BuildClipFromEventVideosAsync(IReadOnlyList<VideoFile> eventVideoFiles, ClipType clipType, string eventFolderPath)
     {
-        if (eventVideoFiles == null || eventVideoFiles.Count == 0)
-        {
-            return null;
-        }
-
         var segments = BuildSegmentsByStartDate(eventVideoFiles);
-
-        var eventFolderPath = Path.GetDirectoryName(eventVideoFiles.First().FilePath);
-        if (string.IsNullOrEmpty(eventFolderPath))
-        {
-            return null;
-        }
-
-        var isEncryptedClip = eventVideoFiles.Any(v => v.IsEncrypted);
-        var (eventInfo, thumbnailUrl) = ReadEventMeta(eventFolderPath, isEncryptedClip);
+        var hasNoMeta = clipType == ClipType.Recent || eventVideoFiles.Any(v => v.IsEncrypted);
+        var (eventInfo, thumbnailUrl) = await GetEventMetaAsync(eventFolderPath, hasNoMeta);
 
         return new Clip(clipType, segments)
         {
@@ -261,13 +270,12 @@ public partial class ClipsService : IClipsService
             .Select(g => BuildSegment(g.First(), g))
             .ToArray();
 
-    // The anchor supplies StartDate and the Duration used for EndDate — callers differ in which
-    // video of the group they anchor on (group-first here vs. iteration cursor in GetRecentClips).
+    // The files of a minute end together, so the longest one started first and covers all of it.
     private static ClipVideoSegment BuildSegment(VideoFile anchor, IEnumerable<VideoFile> segmentVideos)
         => new()
         {
             StartDate = anchor.StartDate,
-            EndDate = anchor.StartDate.Add(anchor.Duration),
+            EndDate = anchor.StartDate.Add(segmentVideos.Max(v => v.Duration)),
             CameraFront = segmentVideos.FirstOrDefault(v => v.Camera == Cameras.Front),
             CameraLeftRepeater = segmentVideos.FirstOrDefault(v => v.Camera == Cameras.LeftRepeater),
             CameraRightRepeater = segmentVideos.FirstOrDefault(v => v.Camera == Cameras.RightRepeater),
@@ -278,62 +286,64 @@ public partial class ClipsService : IClipsService
 
     // Encrypted events keep a generic thumbnail and no metadata: event.json and thumb.png are
     // wrapped for the in-car recipient only and can't be decrypted off-vehicle.
-    private static (Event EventInfo, string ThumbnailUrl) ReadEventMeta(string eventFolderPath, bool isEncryptedClip)
+    private async Task<(Event EventInfo, string ThumbnailUrl)> GetEventMetaAsync(string eventFolderPath, bool hasNoMeta)
     {
-        if (isEncryptedClip)
+        if (hasNoMeta)
         {
             return (null, NoThumbnailImageUrl);
         }
 
-        var eventInfo = TryReadEvent(Path.Combine(eventFolderPath, "event.json"));
-        var thumbnailPath = Path.Combine(eventFolderPath, "thumb.png");
-        var thumbnailUrl = File.Exists(thumbnailPath)
-            ? $"/Api/Thumbnail/{Uri.EscapeDataString(thumbnailPath)}"
-            : NoThumbnailImageUrl;
-        return (eventInfo, thumbnailUrl);
+        if (_eventMeta.TryGetValue(eventFolderPath, out var cached))
+        {
+            return cached;
+        }
+
+        return await ReadFromMediaAsync(() => ReadEventMeta(eventFolderPath));
     }
 
-    private void StartBackgroundRefreshIfNeeded(RefreshMode mode)
+    private async Task<T> ReadFromMediaAsync<T>(Func<T> read)
     {
-        lock (_refreshGate)
+        await _eventMetaReads.WaitAsync();
+        try
         {
-            if (mode == RefreshMode.Full)
-            {
-                _pendingFullRefresh = RefreshMode.Full;
-            }
-
-            if (_refreshTask != null && !_refreshTask.IsCompleted)
-                return;
-
-            var effectiveMode = _pendingFullRefresh.HasValue && mode != RefreshMode.Full
-                ? mode // run the requested mode first, full will follow
-                : (_pendingFullRefresh ?? mode);
-
-            if (effectiveMode == RefreshMode.Full)
-                _pendingFullRefresh = null;
-
-            _refreshTask = Task.Run(async () =>
-            {
-                await RefreshCacheWorkerAsync(effectiveMode);
-
-                // After completion, check if a full refresh was queued
-                lock (_refreshGate)
-                {
-                    if (_pendingFullRefresh.HasValue)
-                    {
-                        var pending = _pendingFullRefresh.Value;
-                        _pendingFullRefresh = null;
-                        _refreshTask = Task.Run(async () => await RefreshCacheWorkerAsync(pending));
-                    }
-                }
-            });
+            // On its own thread: a busy disk blocks each read for a long time, and the thread pool is
+            // what serves the video streams.
+            return await Task.Factory.StartNew(
+                read,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
         }
+        finally
+        {
+            _eventMetaReads.Release();
+        }
+    }
+
+    private (Event EventInfo, string ThumbnailUrl) ReadEventMeta(string eventFolderPath)
+    {
+        var eventInfo = TryReadEvent(Path.Combine(eventFolderPath, "event.json"));
+        var thumbnailPath = Path.Combine(eventFolderPath, "thumb.png");
+        var hasThumbnail = File.Exists(thumbnailPath);
+        var meta = (eventInfo, hasThumbnail
+            ? $"/Api/Thumbnail/{Uri.EscapeDataString(thumbnailPath)}"
+            : NoThumbnailImageUrl);
+
+        // Anything missing may still be on its way (event being copied, disk hiccup): look again next time.
+        if (eventInfo != null && hasThumbnail)
+        {
+            _eventMeta[eventFolderPath] = meta;
+        }
+
+        return meta;
     }
 
     private async Task RefreshCacheWorkerAsync(RefreshMode mode)
     {
+        _eventMeta.Clear();
         try
         {
+            await _clipIndexRepository.SetCompleteAsync(false);
             if (mode == RefreshMode.Incremental)
             {
                 await RefreshIncrementalAsync();
@@ -342,6 +352,8 @@ public partial class ClipsService : IClipsService
             {
                 await RefreshFullAsync();
             }
+
+            await StoreEventReasonsAsync();
         }
         catch (Exception ex)
         {
@@ -349,7 +361,27 @@ public partial class ClipsService : IClipsService
         }
         finally
         {
+            _library.Invalidate();
             _refreshProgressService.Complete();
+        }
+    }
+
+    // The filter needs the reason of every event. Reading thousands of small files takes a while on a hard disk, so it is
+    // done once per event. Without that file (still being copied?) the event is asked for again next time.
+    private async Task StoreEventReasonsAsync()
+        => await StoreEventReasonsAsync(await _clipIndexRepository.GetDirectoriesWithoutReasonAsync());
+
+    private async Task StoreEventReasonsAsync(IEnumerable<string> eventDirectories)
+    {
+        foreach (var directories in eventDirectories.Chunk(500))
+        {
+            // In four parts, half of the reads that are allowed, so that the pages of the list do not wait behind these
+            var reasons = await Task.WhenAll(directories.Chunk(125).Select(part => ReadFromMediaAsync(() => part
+                .Select(directory => (directory, eventInfo: TryReadEvent(Path.Combine(directory, "event.json"))))
+                .Where(read => read.eventInfo != null)
+                .Select(read => (read.directory, read.eventInfo.Reason ?? ""))
+                .ToList())));
+            await _clipIndexRepository.SaveReasonsAsync(reasons.SelectMany(part => part).ToList());
         }
     }
 
@@ -361,7 +393,7 @@ public partial class ClipsService : IClipsService
         var maxTicks = await _clipIndexRepository.GetMaxStartTicksAsync();
         if (!maxTicks.HasValue)
         {
-            // GetClipsAsync skips Incremental on cold start, but stay defensive in case some
+            // StartRefreshAsync skips Incremental on cold start, but stay defensive in case some
             // other caller triggers it without a queued Full behind it.
             Log.Information("Incremental refresh: no existing data in database; deferring to full refresh.");
             return;
@@ -369,8 +401,6 @@ public partial class ClipsService : IClipsService
 
         var cutoff = new DateTime(maxTicks.Value).AddHours(-1);
         Log.Information("Incremental refresh: scanning for events since {Cutoff}.", cutoff);
-
-        var knownVideoFiles = SeedKnownFiles();
 
         var candidatePaths = EnumerateCandidatePathsSince(settings, cutoff);
         var totalCandidates = candidatePaths.Count;
@@ -382,32 +412,14 @@ public partial class ClipsService : IClipsService
             return;
         }
 
+        var indexedPaths = await _clipIndexRepository.GetAllFilePathsAsync();
         _refreshProgressService.Start(totalCandidates, "incremental");
 
-        var batchResults = await ProcessBatchInternalAsync(candidatePaths, knownVideoFiles);
+        var batchResults = await ProcessBatchInternalAsync(SkipIndexed(candidatePaths, indexedPaths).ToList());
 
         if (batchResults.Count > 0)
         {
             await _clipIndexRepository.UpsertVideoFilesAsync(batchResults);
-        }
-
-        // Merge new files into the existing in-memory cache instead of re-loading the entire DB.
-        var existingVideoFiles = (_cache ?? Array.Empty<Clip>())
-            .SelectMany(c => c.Segments.SelectMany(s => s.VideoFiles))
-            .Where(v => v != null);
-
-        var mergedByPath = new Dictionary<string, VideoFile>(StringComparer.OrdinalIgnoreCase);
-        foreach (var v in existingVideoFiles)
-            mergedByPath[v.FilePath] = v;
-        foreach (var v in batchResults)
-            mergedByPath[v.FilePath] = v;
-
-        var cache = BuildClipCache(mergedByPath.Values, knownDirectories: null, out var prunedDirectories);
-        _cache = cache;
-
-        if (prunedDirectories.Length > 0)
-        {
-            await _clipIndexRepository.RemoveByDirectoriesAsync(prunedDirectories);
         }
 
         stopwatch.Stop();
@@ -425,8 +437,6 @@ public partial class ClipsService : IClipsService
         var initialBatchSize = Math.Max(settings.IndexingBatchSize, settings.IndexingMinBatchSize);
         var minBatchSize = Math.Max(1, settings.IndexingMinBatchSize);
 
-        var knownVideoFiles = SeedKnownFiles();
-
         var candidatePaths = EnumerateCandidatePaths(settings);
         var totalCandidates = candidatePaths.Count;
         Log.Information(
@@ -436,7 +446,7 @@ public partial class ClipsService : IClipsService
             minBatchSize,
             settings.IndexingMaxMemoryUtilization);
 
-        // Get all currently indexed paths to detect stale entries later
+        // Get all currently indexed paths to skip known files now and detect stale entries later
         var indexedPaths = await _clipIndexRepository.GetAllFilePathsAsync();
 
         _refreshProgressService.Start(totalCandidates, "full");
@@ -447,7 +457,7 @@ public partial class ClipsService : IClipsService
         var currentBatchSize = initialBatchSize;
         var batchNumber = 0;
 
-        foreach (var path in candidatePaths)
+        foreach (var path in SkipIndexed(candidatePaths, indexedPaths))
         {
             pendingPaths.Add(path);
 
@@ -459,14 +469,14 @@ public partial class ClipsService : IClipsService
                     pendingPaths,
                     currentBatchSize,
                     minBatchSize,
-                    knownVideoFiles,
                     aggregatedResults,
                     settings,
                     CancellationToken.None);
             }
         }
 
-        if (pendingPaths.Count > 0)
+        // More than one round when a lack of memory made the batch smaller
+        while (pendingPaths.Count > 0)
         {
             batchNumber++;
             currentBatchSize = await ExecuteBatchAsync(
@@ -474,30 +484,37 @@ public partial class ClipsService : IClipsService
                 pendingPaths,
                 Math.Min(currentBatchSize, pendingPaths.Count),
                 minBatchSize,
-                knownVideoFiles,
                 aggregatedResults,
                 settings,
                 CancellationToken.None);
         }
 
         // Remove stale entries (files in DB but no longer on disk)
-        var stalePaths = indexedPaths.Where(p => !candidatePathSet.Contains(p)).ToList();
+        // Not a single clip is what an unmounted share looks like, also with the empty folders that older containers left in
+        // the bare mount point. Rebuilding a large index takes hours. Only the last event may just be gone.
+        var rootPath = Path.GetFullPath(settings.ClipsRootPath);
+        var isUnmounted = totalCandidates == 0 &&
+            (!Directory.Exists(rootPath) || !Directory.EnumerateDirectories(rootPath).Any() ||
+             indexedPaths.Select(Path.GetDirectoryName).Distinct().Skip(1).Any());
+        var stalePaths = indexedPaths
+            .Where(p => !candidatePathSet.Contains(p))
+            .GroupBy(Path.GetDirectoryName)
+            // The scan leaves out what cannot be read, but it is not gone
+            .Where(files => !(PathSafety.IsUnder(rootPath, files.Key) && (isUnmounted || IsUnreadable(files.Key))))
+            .SelectMany(files => files)
+            .ToList();
         if (stalePaths.Count > 0)
         {
             Log.Information("Full refresh: removing {StaleCount} stale entries from database.", stalePaths.Count);
             await _clipIndexRepository.RemoveByFilePathsAsync(stalePaths);
+            foreach (var directory in stalePaths.Select(Path.GetDirectoryName).Distinct().Where(d => !Directory.Exists(d)))
+            {
+                _routeStore.Remove(directory);
+            }
         }
 
-        // We just enumerated the disk — reuse those directory names instead of stat-ing every clip.
-        var knownDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in candidatePaths)
-        {
-            var dir = Path.GetDirectoryName(p);
-            if (!string.IsNullOrEmpty(dir))
-                knownDirectories.Add(SqliteClipIndexRepository.NormalizeDirectory(dir));
-        }
-
-        await UpdateCacheAsync(aggregatedResults, knownDirectories);
+        if (totalCandidates > 0)
+            await _clipIndexRepository.SetCompleteAsync(true);
 
         stopwatch.Stop();
 
@@ -508,7 +525,7 @@ public partial class ClipsService : IClipsService
             .Count();
 
         Log.Information(
-            "Full event indexing completed in {Elapsed}. Indexed {VideoCount} video files across {EventCount} events using {BatchCount} batches. Removed {StaleCount} stale entries.",
+            "Full event indexing completed in {Elapsed}. Indexed {VideoCount} new video files across {EventCount} events using {BatchCount} batches. Removed {StaleCount} stale entries.",
             stopwatch.Elapsed,
             aggregatedResults.Count,
             totalEventCount,
@@ -521,7 +538,6 @@ public partial class ClipsService : IClipsService
         List<string> pendingPaths,
         int requestedBatchSize,
         int minBatchSize,
-        ConcurrentDictionary<string, VideoFile> knownVideoFiles,
         List<VideoFile> aggregateResults,
         Settings settings,
         CancellationToken cancellationToken)
@@ -552,7 +568,7 @@ public partial class ClipsService : IClipsService
             snapshotBefore.Utilization,
             settings.IndexingMaxMemoryUtilization);
 
-        var batchResults = await ProcessBatchInternalAsync(batchPaths, knownVideoFiles);
+        var batchResults = await ProcessBatchInternalAsync(batchPaths);
 
         var batchEventCount = batchResults
             .Select(v => v?.EventFolderName)
@@ -565,10 +581,13 @@ public partial class ClipsService : IClipsService
         if (batchResults.Count > 0)
         {
             await _clipIndexRepository.UpsertVideoFilesAsync(batchResults);
+            // Not only at the end: the first indexing of a large library takes hours, and the filter is used before that
+            await StoreEventReasonsAsync(batchResults
+                .Where(v => v.ClipType != ClipType.Recent && !v.IsEncrypted)
+                .Select(v => Path.GetDirectoryName(v.FilePath))
+                .Distinct());
         }
 
-        // Cache rebuild is deferred until the end of the refresh — rebuilding per batch is O(N²)
-        // and triggers Directory.Exists per cached event clip every time.
         var snapshotAfter = CaptureMemorySnapshot();
 
         Log.Information(
@@ -596,13 +615,14 @@ public partial class ClipsService : IClipsService
         while (true)
         {
             var snapshot = CaptureMemorySnapshot();
+            var isMinimumBatch = adjustedBatchSize == minBatchSize;
 
             if (settings.IndexingMaxMemoryUtilization <= 0 || snapshot.Utilization <= settings.IndexingMaxMemoryUtilization)
             {
                 return (adjustedBatchSize, snapshot);
             }
 
-            if (adjustedBatchSize > minBatchSize)
+            if (!isMinimumBatch)
             {
                 var reducedBatchSize = Math.Max(minBatchSize, adjustedBatchSize / 2);
                 Log.Warning(
@@ -626,15 +646,20 @@ public partial class ClipsService : IClipsService
             }
 
             PerformGarbageCollection($"memory-pressure (batch {batchNumber})");
+
+            // One pause per batch. Waiting for the threshold instead can wait forever, because memory
+            // that is still in use here is not going to be released by an indexer that stands still.
+            if (isMinimumBatch)
+            {
+                return (adjustedBatchSize, snapshot);
+            }
         }
     }
 
-    private async Task<List<VideoFile>> ProcessBatchInternalAsync(
-        List<string> batchPaths,
-        ConcurrentDictionary<string, VideoFile> knownVideoFiles)
+    private async Task<List<VideoFile>> ProcessBatchInternalAsync(List<string> batchPaths)
     {
         var tasks = batchPaths
-            .Select(path => ProcessVideoFileAsync(path, knownVideoFiles))
+            .Select(ProcessVideoFileAsync)
             .ToArray();
 
         var processed = await Task.WhenAll(tasks);
@@ -643,17 +668,10 @@ public partial class ClipsService : IClipsService
             .ToList();
     }
 
-    private async Task<VideoFile> ProcessVideoFileAsync(
-        string path,
-        ConcurrentDictionary<string, VideoFile> knownVideoFiles)
+    private async Task<VideoFile> ProcessVideoFileAsync(string path)
     {
         try
         {
-            if (knownVideoFiles.TryGetValue(path, out var known))
-            {
-                return known;
-            }
-
             var match = FileNameRegex.Match(path);
             if (!match.Success)
             {
@@ -661,17 +679,38 @@ public partial class ClipsService : IClipsService
                 return null;
             }
 
-            var parsed = await TryParseVideoFileAsync(path, match);
-            if (parsed != null)
-            {
-                knownVideoFiles[path] = parsed;
-            }
-
-            return parsed;
+            return await TryParseVideoFileAsync(path, match);
         }
         finally
         {
             _refreshProgressService.Increment();
+        }
+    }
+
+    // Leaves out folders that cannot be read, like lost+found
+    private static EnumerationOptions ScanOptions(bool recurse = false)
+        => new() { RecurseSubdirectories = recurse, AttributesToSkip = 0 };
+
+    // Events deleted over the network lie in the recycle bin of the share, and its snapshots hold every event once more:
+    // .Recycle.Bin, .Trash-1000 (all hidden folders are left out), #recycle, @Recycle, $RECYCLE.BIN, #snapshot, @Recently-Snapshot
+    private static readonly Regex RecycleBinRegex = new(
+        @"[\\/](?:\.[^\\/]*|[#@$](?:recycle(?:\.bin)?|(?:recently-)?snapshot))[\\/]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool IsUnreadable(string directory)
+    {
+        try
+        {
+            Directory.EnumerateFileSystemEntries(directory).GetEnumerator().Dispose();
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return true;
         }
     }
 
@@ -686,7 +725,15 @@ public partial class ClipsService : IClipsService
             return new List<string>();
         }
 
-        var allMp4Files = Directory.EnumerateFiles(rootPath, "*.mp4", SearchOption.AllDirectories).ToList();
+        foreach (var folder in Directory.EnumerateDirectories(rootPath).Where(IsUnreadable))
+            Log.Warning("{Folder} is left out: the user this app runs as may not read it.", folder);
+
+        // Decrypted copies are no events of their own when their folder lies inside the clips folder.
+        var cachePath = string.IsNullOrWhiteSpace(settings.DecryptedCachePath) ? null : Path.GetFullPath(settings.DecryptedCachePath);
+        var allMp4Files = Directory.EnumerateFiles(rootPath, "*.mp4", ScanOptions(recurse: true))
+            .Where(path => !RecycleBinRegex.IsMatch(path, Path.TrimEndingDirectorySeparator(rootPath).Length))
+            .Where(path => cachePath == null || !PathSafety.IsUnder(cachePath, path) || !ClipDecryptionService.IsDecryptedCopy(path, cachePath, rootPath))
+            .ToList();
         Log.Information("Found {TotalMp4Count} .mp4 files in {ClipsRootPath}.", allMp4Files.Count, rootPath);
 
         if (allMp4Files.Count == 0)
@@ -756,7 +803,7 @@ public partial class ClipsService : IClipsService
             if (clipTypeDir == "RecentClips")
             {
                 // RecentClips has no event subfolders — files are directly in the folder
-                foreach (var filePath in Directory.EnumerateFiles(clipTypePath, "*.mp4"))
+                foreach (var filePath in Directory.EnumerateFiles(clipTypePath, "*.mp4", ScanOptions()))
                 {
                     var fileName = Path.GetFileName(filePath);
                     var fileMatch = FileTimestampRegex.Match(fileName);
@@ -773,7 +820,7 @@ public partial class ClipsService : IClipsService
             else
             {
                 // SavedClips/SentryClips have event subfolders named with timestamps
-                foreach (var eventDir in Directory.EnumerateDirectories(clipTypePath))
+                foreach (var eventDir in Directory.EnumerateDirectories(clipTypePath, "*", ScanOptions()))
                 {
                     var folderName = Path.GetFileName(eventDir);
                     var folderMatch = FolderTimestampRegex.Match(folderName);
@@ -784,7 +831,7 @@ public partial class ClipsService : IClipsService
                     if (folderDate < cutoff)
                         continue;
 
-                    foreach (var filePath in Directory.EnumerateFiles(eventDir, "*.mp4"))
+                    foreach (var filePath in Directory.EnumerateFiles(eventDir, "*.mp4", ScanOptions()))
                     {
                         if (FileNameRegex.IsMatch(filePath))
                         {
@@ -799,18 +846,16 @@ public partial class ClipsService : IClipsService
         return matched;
     }
 
-    // Seeds the already-parsed files map from the in-memory clip cache so a refresh skips re-probing.
-    private ConcurrentDictionary<string, VideoFile> SeedKnownFiles()
+    // Files already in the index need no work: count them as processed and leave their rows alone.
+    private IEnumerable<string> SkipIndexed(IEnumerable<string> candidatePaths, HashSet<string> indexedPaths)
     {
-        var knownVideoFiles = new ConcurrentDictionary<string, VideoFile>(StringComparer.OrdinalIgnoreCase);
-        foreach (var video in (_cache ?? Array.Empty<Clip>())
-                     .SelectMany(c => c.Segments.SelectMany(s => s.VideoFiles))
-                     .Where(v => v != null))
+        foreach (var path in candidatePaths)
         {
-            knownVideoFiles[video.FilePath] = video;
+            if (indexedPaths.Contains(path))
+                _refreshProgressService.Increment();
+            else
+                yield return path;
         }
-
-        return knownVideoFiles;
     }
 
     // Builds the clip timestamp from the master FileNameRegex's v*-prefixed groups.
@@ -827,13 +872,13 @@ public partial class ClipsService : IClipsService
 
     private static DateTime ParseTimestampFromMatch(Match match)
     {
-        return new DateTime(
-            int.Parse(match.Groups["year"].Value),
-            int.Parse(match.Groups["month"].Value),
-            int.Parse(match.Groups["day"].Value),
-            int.Parse(match.Groups["hour"].Value),
-            int.Parse(match.Groups["minute"].Value),
-            int.Parse(match.Groups["second"].Value));
+        // Without a time, or with an impossible date: as late as it can be, so that the folder is looked into
+        string Part(string name, string missing) => match.Groups[name].Success ? match.Groups[name].Value : missing;
+        return DateTime.TryParseExact(
+            Part("year", "") + Part("month", "") + Part("day", "") + Part("hour", "23") + Part("minute", "59") + Part("second", "59"),
+            "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var timestamp)
+            ? timestamp
+            : DateTime.MaxValue;
     }
 
     private static void PerformGarbageCollection(string reason)
@@ -853,8 +898,10 @@ public partial class ClipsService : IClipsService
         var availableMemory = gcInfo.TotalAvailableMemoryBytes > 0
             ? gcInfo.TotalAvailableMemoryBytes
             : gcInfo.HighMemoryLoadThresholdBytes;
+        // This process only: gcInfo.MemoryLoadBytes is the load of the whole machine, which indexing
+        // slower or pausing does nothing about. The available memory respects a container limit.
         var utilization = availableMemory > 0
-            ? (double)gcInfo.MemoryLoadBytes / availableMemory
+            ? (double)workingSet / availableMemory
             : 0d;
 
         return new MemorySnapshot(workingSet, managedMemory, availableMemory, utilization);
@@ -883,67 +930,23 @@ public partial class ClipsService : IClipsService
         public double AvailableMemoryInMegabytes => BytesToMegabytes(AvailableMemoryBytes);
     }
 
-    private async Task UpdateCacheAsync(IReadOnlyCollection<VideoFile> videoFiles, HashSet<string> knownDirectories = null)
+    private async Task<Clip[]> BuildClipCacheAsync(IReadOnlyList<VideoFile> videoFiles)
     {
-        try
-        {
-            var cache = BuildClipCache(videoFiles, knownDirectories, out var prunedDirectories);
-            _cache = cache;
+        var recentClips = GetRecentClips(videoFiles.Where(v => v.ClipType == ClipType.Recent).ToList());
 
-            if (prunedDirectories.Length > 0)
-            {
-                await _clipIndexRepository.RemoveByDirectoriesAsync(prunedDirectories);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "Failed to update clip cache during indexing.");
-        }
-    }
+        var eventClips = await Task.WhenAll(videoFiles
+            .Where(v => !string.IsNullOrWhiteSpace(v.EventFolderName))
+            .GroupBy(v => Path.GetDirectoryName(v.FilePath), StringComparer.OrdinalIgnoreCase)
+            .Select(g => BuildClipFromEventVideosAsync(g.ToList(), g.First().ClipType, g.Key)));
 
-    private Clip[] BuildClipCache(IEnumerable<VideoFile> videoFiles, out string[] prunedDirectories)
-        => BuildClipCache(videoFiles, knownDirectories: null, out prunedDirectories);
-
-    private Clip[] BuildClipCache(IEnumerable<VideoFile> videoFiles, HashSet<string> knownDirectories, out string[] prunedDirectories)
-    {
-        if (videoFiles == null)
-        {
-            prunedDirectories = Array.Empty<string>();
-            return Array.Empty<Clip>();
-        }
-
-        var snapshot = videoFiles
-            .Where(v => v != null)
-            .ToArray();
-
-        if (snapshot.Length == 0)
-        {
-            prunedDirectories = Array.Empty<string>();
-            return Array.Empty<Clip>();
-        }
-
-        var recentClips = GetRecentClips(snapshot
-            .Where(v => v.ClipType == ClipType.Recent)
-            .ToList()).ToList();
-
-        var eventClips = snapshot
-            .Select(v => v.EventFolderName)
-            .Where(e => !string.IsNullOrWhiteSpace(e))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .AsParallel()
-            .Select(e => ParseClip(e, snapshot))
-            .ToArray();
-
-        var combined = eventClips
-            .Concat(recentClips.AsParallel())
+        return eventClips
+            .Where(clip => clip != null)
+            .Concat(recentClips)
             .OrderByDescending(c => c.StartDate)
             .ToArray();
-
-        var sanitized = PruneMissingEventClips(combined, knownDirectories, out prunedDirectories);
-        return sanitized;
     }
 
-    private Clip[] PruneMissingEventClips(Clip[] clips, HashSet<string> knownDirectories, out string[] removedDirectories)
+    private Clip[] PruneMissingEventClips(Clip[] clips, out string[] removedDirectories)
     {
         removedDirectories = Array.Empty<string>();
 
@@ -973,20 +976,13 @@ public partial class ClipsService : IClipsService
                 continue;
             }
 
-            // Prefer the set we just built from the disk enumeration — avoids a syscall per clip.
-            // When that's not available (initial load), fall back to a real Directory.Exists.
-            var normalized = SqliteClipIndexRepository.NormalizeDirectory(clip.DirectoryPath);
-            var exists = knownDirectories != null
-                ? knownDirectories.Contains(normalized)
-                : Directory.Exists(clip.DirectoryPath);
-
-            if (exists)
+            if (Directory.Exists(clip.DirectoryPath) || IsUnreadable(clip.DirectoryPath))
             {
                 filtered.Add(clip);
                 continue;
             }
 
-            if (missing.Add(normalized))
+            if (missing.Add(SqliteClipIndexRepository.NormalizeDirectory(clip.DirectoryPath)))
             {
                 Log.Information("Removed cached event at {DirectoryPath} because it no longer exists on disk.", clip.DirectoryPath);
             }
@@ -1009,13 +1005,13 @@ public partial class ClipsService : IClipsService
         for (var i = 0; i < recentVideoFiles.Count;)
         {
             var currentVideoFile = recentVideoFiles[i];
-            var segmentVideos = recentVideoFiles.Where(f => f.StartDate == currentVideoFile.StartDate).ToList();
+            var segmentVideos = recentVideoFiles.Skip(i).TakeWhile(f => f.StartDate == currentVideoFile.StartDate).ToList();
             var segment = BuildSegment(currentVideoFile, segmentVideos);
 
             currentClipSegments.Add(segment);
 
             // Set i to the video after the last video in this clip segment, ie: the first video of the next segment.
-            i = i + segmentVideos.Count + 1;
+            i += segmentVideos.Count;
 
             // No more recent video files
             if (i >= recentVideoFiles.Count)
@@ -1028,13 +1024,10 @@ public partial class ClipsService : IClipsService
                 yield break;
             }
 
-            const int segmentVideoGapToleranceInSeconds = 5;
-            var nextSegmentFirstVideo = recentVideoFiles[i];
-            // Next video is within X seconds of last video of current segment, continue building clip segments
-            if (nextSegmentFirstVideo.StartDate <= segment.EndDate.AddSeconds(segmentVideoGapToleranceInSeconds))
+            // The next one is older. The list splits the drives by the same rule.
+            if (segment.StartDate - recentVideoFiles[i].StartDate <= SqliteClipIndexRepository.MaxRecentGap)
                 continue;
 
-            // Next video is more than X seconds, assume it's a new recent video clip
             yield return new Clip(ClipType.Recent, currentClipSegments.ToArray())
             {
                 ThumbnailUrl = NoThumbnailImageUrl
@@ -1139,9 +1132,12 @@ public partial class ClipsService : IClipsService
     /// decrypted video URLs and real durations. Returns null when nothing playable came out (e.g. not
     /// connected, or only console-only files). Auth failures propagate as exceptions to the caller.
     /// </summary>
-    public async Task<Clip> PrepareEncryptedEventAsync(string eventDir, CancellationToken cancellationToken = default)
+    public async Task<Clip> PrepareEncryptedEventAsync(string eventDir, CancellationToken cancellationToken = default, ICollection<FekError> errors = null)
     {
+        errors ??= new List<FekError>();
         var result = await _clipDecryptionService.EnsureEventDecryptedAsync(eventDir, cancellationToken);
+        foreach (var error in result.Errors)
+            errors.Add(error);
 
         var videoFiles = new List<VideoFile>();
         foreach (var file in Directory.EnumerateFiles(eventDir, "*.mp4"))
@@ -1161,10 +1157,21 @@ public partial class ClipsService : IClipsService
             var videoFile = await BuildDecryptedVideoFileAsync(file, playablePath, match);
             if (videoFile != null)
                 videoFiles.Add(videoFile);
+            else
+                errors.Add(new FekError(file, "The video cannot be read."));
         }
 
         if (videoFiles.Count == 0)
             return null;
+
+        if (result.Status == DecryptStatus.NothingToDecrypt)
+        {
+            // The user has replaced the encrypted files by plain ones, which the index does not notice.
+            await _clipIndexRepository.UpsertVideoFilesAsync(videoFiles);
+            _library.Invalidate();
+            if (await GetClipByDirectoryAsync(eventDir) is { IsEncrypted: false } plainClip)
+                return plainClip;
+        }
 
         var segments = BuildSegmentsByStartDate(videoFiles);
         return new Clip(videoFiles[0].ClipType, segments)
@@ -1191,8 +1198,8 @@ public partial class ClipsService : IClipsService
         return new VideoFile
         {
             // Point FilePath at the decrypted, playable file (not the encrypted /media source) so
-            // server-side consumers like export feed ffmpeg readable bytes. This clip is transient
-            // (returned to the caller, never persisted to the index), so it's safe to diverge here.
+            // server-side consumers like export feed ffmpeg readable bytes. A row with the path of a
+            // decrypted copy is never stored in the index, only one of a file that is plain itself.
             FilePath = playablePath,
             Url = VideoFile.BuildApiUrl(playablePath),
             EventFolderName = eventFolderName,
@@ -1202,16 +1209,6 @@ public partial class ClipsService : IClipsService
             Duration = duration.Value,
             IsEncrypted = false
         };
-    }
-
-    private static Clip ParseClip(string eventFolderName, IEnumerable<VideoFile> videoFiles)
-    {
-        var eventVideoFiles = videoFiles
-            .AsParallel()
-            .Where(v => v.EventFolderName == eventFolderName)
-            .ToList();
-
-        return BuildClipFromEventVideos(eventVideoFiles, eventVideoFiles.First().ClipType);
     }
 
     private static Event TryReadEvent(string path)

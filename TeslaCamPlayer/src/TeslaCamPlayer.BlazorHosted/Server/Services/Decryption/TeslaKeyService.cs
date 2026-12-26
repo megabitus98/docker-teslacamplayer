@@ -41,10 +41,29 @@ public sealed class TeslaKeyService : ITeslaKeyService
             var byId = chunk.ToDictionary(r => r.Id, r => r);
             var payload = BuildPayload(chunk);
 
-            var json = await PostBatchAsync(payload, cancellationToken);
+            try
+            {
+                ReadKeys(await PostBatchAsync(payload, cancellationToken), byId, keys, errors);
+            }
+            catch (Exception ex) when (ex is not (TeslaNotConnectedException or TeslaRefreshFailedException) && !cancellationToken.IsCancellationRequested)
+            {
+                // An outage or a rate limit: the keys received so far are good, and the next try asks only for the rest.
+                Log.Warning(ex, "Tesla decrypt/batch failed");
+                errors.AddRange(cloudKeyed.Skip(offset).Where(r => !keys.ContainsKey(r.Id)).Select(r => new FekError(r.Id, ex.Message)));
+                break;
+            }
+        }
+
+        return new FekBatchResult(keys, errors);
+    }
+
+    private static void ReadKeys(string json, Dictionary<string, FekRequest> byId, Dictionary<string, byte[]> keys, List<FekError> errors)
+    {
+        try
+        {
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("results", out var results))
-                continue;
+                return;
 
             foreach (var res in results.EnumerateArray())
             {
@@ -64,8 +83,10 @@ public sealed class TeslaKeyService : ITeslaKeyService
                     keys[id] = Convert.FromBase64String(b64);
             }
         }
-
-        return new FekBatchResult(keys, errors);
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+        {
+            throw new HttpRequestException("Tesla's key server gave an unreadable answer. Try again later.", ex);
+        }
     }
 
     private static string BuildPayload(IReadOnlyList<FekRequest> chunk)
@@ -99,7 +120,10 @@ public sealed class TeslaKeyService : ITeslaKeyService
         if (status == HttpStatusCode.Unauthorized)
             throw new TeslaRefreshFailedException("Tesla rejected the access token for decryption. Reconnect your account.");
         if (!((int)status >= 200 && (int)status < 300))
-            throw new InvalidOperationException($"decrypt/batch returned {(int)status}: {Truncate(body)}");
+        {
+            Log.Warning("Tesla decrypt/batch returned {Status}: {Body}", (int)status, Truncate(body));
+            throw new HttpRequestException($"Tesla's key server answered {(int)status}. Try again later.");
+        }
 
         return body;
     }
@@ -117,7 +141,14 @@ public sealed class TeslaKeyService : ITeslaKeyService
         request.Headers.TryAddWithoutValidation("Origin", Origin);
         request.Headers.TryAddWithoutValidation("Referer", Origin + "/");
 
-        return await client.SendAsync(request, cancellationToken);
+        try
+        {
+            return await client.SendAsync(request, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new HttpRequestException($"Tesla's key server cannot be reached ({ex.Message}). Try again later.", ex);
+        }
     }
 
     private static string Truncate(string s) => s.Length <= 300 ? s : s[..300];

@@ -6,82 +6,56 @@ using Xunit;
 namespace TeslaCamPlayer.Tests;
 
 /// <summary>
-/// The HUD overlay is applied with shortest=1, so if the HUD frame sequence is shorter than the video
-/// ffmpeg silently trims the video and still exits 0. These pin the arithmetic that prevents that.
+/// Picture, overlays and cameras are separate streams that only stay together because they count the same frames.
 /// </summary>
 public class ExportTimingTests
 {
-    private const double Fps = 30.0;
-
     // Chunk durations that actually occur: whole frames, awkward fractions, and many small pieces.
     public static TheoryData<double[]> ChunkSets => new()
     {
         new[] { 10.0, 10.0, 15.0 },
         new[] { 8.117, 8.117, 8.117 },
         new[] { 25.41, 25.41, 25.41 },
-        new[] { 8.12, 8.12 },
+        Enumerable.Repeat(60.01, 11).ToArray(),
         Enumerable.Repeat(0.1, 25).ToArray(),
+        new[] { 5.0, 0.01 }, // an interval that ends right after a minute starts
         new[] { 178.0 },
         new[] { 0.021 },
     };
 
-    private static double VideoFrames(double[] chunks)
-        => chunks.Sum(d => Math.Ceiling(Fps * d));
-
-    private static double HudFrames(double[] chunks)
-        => Math.Ceiling(Fps * ExportTiming.HudDurationSeconds(chunks.Sum(), chunks.Length, Fps));
-
     [Theory]
     [MemberData(nameof(ChunkSets))]
-    public void HudIsNeverShorterThanTheVideo(double[] chunks)
+    public void NoChunkStartsMoreThanHalfAFrameFromItsTime(double[] chunks)
     {
-        // The invariant that keeps shortest=1 trimming the HUD instead of the export.
-        Assert.True(
-            HudFrames(chunks) >= VideoFrames(chunks),
-            $"HUD {HudFrames(chunks)} frames < video {VideoFrames(chunks)} frames — export would be truncated");
-    }
+        var frames = ExportTiming.ChunkFrames(chunks);
 
-    [Fact]
-    public void OldFormulaTruncatedTheVideo()
-    {
-        // Documents the bug this replaced: the HUD length used to be ceil(fps * total), and
-        // sum(ceil(x)) > ceil(sum(x)) whenever the chunks aren't whole frames.
-        var chunks = new[] { 25.41, 25.41, 25.41 };
-        var oldHudFrames = Math.Ceiling(Fps * chunks.Sum());
-
-        Assert.True(oldHudFrames < VideoFrames(chunks));
-        Assert.Equal(2, VideoFrames(chunks) - oldHudFrames);
-
-        // Whole-frame durations hid it — which is why the original exports all measured clean.
-        var wholeFrames = new[] { 10.0, 10.0, 15.0 };
-        Assert.Equal(VideoFrames(wholeFrames), Math.Ceiling(Fps * wholeFrames.Sum()));
-    }
-
-    [Fact]
-    public void ChunkOutputSecondsSnapsUpToTheFrameGrid()
-    {
-        Assert.Equal(10.0, ExportTiming.ChunkOutputSeconds(10.0, Fps));      // already whole frames
-        Assert.Equal(244 / Fps, ExportTiming.ChunkOutputSeconds(8.12, Fps)); // ceil(243.6) = 244
-        Assert.Equal(1 / Fps, ExportTiming.ChunkOutputSeconds(0.021, Fps));  // sub-frame still costs a frame
-    }
-
-    [Theory]
-    [MemberData(nameof(ChunkSets))]
-    public void ChunkOutputSecondsNeverShortensAChunk(double[] chunks)
-    {
-        foreach (var d in chunks)
+        for (var i = 0; i <= chunks.Length; i++)
         {
-            var snapped = ExportTiming.ChunkOutputSeconds(d, Fps);
-            Assert.True(snapped >= d, $"{snapped} < {d}");
-            Assert.True(snapped - d < 1 / Fps, "snapped more than one frame past the chunk");
+            var offBy = frames.Take(i).Sum() - chunks.Take(i).Sum() * ExportTiming.FrameRate;
+            Assert.InRange(offBy, -0.501, 0.501);
         }
     }
 
     [Fact]
-    public void DegenerateFrameRatesDoNotDivideByZero()
+    public void ACameraWithOtherChunkBoundaries_HasTheSameLength()
     {
-        Assert.Equal(5.0, ExportTiming.ChunkOutputSeconds(5.0, 0));
-        Assert.Equal(5.0, ExportTiming.HudDurationSeconds(5.0, 3, 0));
-        Assert.Equal(5.0, ExportTiming.HudDurationSeconds(5.0, -1, Fps));
+        // A camera that is missing for a minute gets other pieces than the rest.
+        var whole = ExportTiming.ChunkFrames([60.01, 60.01, 60.01]);
+        var pieces = ExportTiming.ChunkFrames([60.01, 20.005, 40.005, 60.01]);
+
+        Assert.Equal(whole.Sum(), pieces.Sum());
+        Assert.Equal(whole[0], pieces[0]);
+        Assert.Equal(whole[2], pieces[3]);
     }
+
+    [Fact]
+    public void AChunkWithoutAWholeFrame_GetsNone()
+        => Assert.Equal([150, 0], ExportTiming.ChunkFrames([5.0, 0.01]));
+
+    [Theory]
+    [MemberData(nameof(ChunkSets))]
+    public void OverlayIsNeverShorterThanTheVideo(double[] chunks)
+        => Assert.True(
+            Math.Ceiling(ExportTiming.HudDurationSeconds(chunks.Sum()) * ExportTiming.FrameRate) >= ExportTiming.ChunkFrames(chunks).Sum(),
+            "shortest=1 would cut the export");
 }

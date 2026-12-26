@@ -57,7 +57,7 @@ echo ================================
 echo.
 echo Before running this application, ensure you have:
 echo   1. FFmpeg 6.1+ installed and in your PATH (https://ffmpeg.org/download.html)
-echo   2. Python 3.8+ installed (https://www.python.org/downloads/)
+echo   2. Python 3.9 to 3.14 installed (https://www.python.org/downloads/)
 echo   3. Python render libraries: pip install Pillow mapbox-vector-tile==2.2.0
 echo.
 echo Configuration:
@@ -70,6 +70,7 @@ $setupScript | Out-File -FilePath (Join-Path $OutputPath "SETUP.bat") -Encoding 
 # Create run script
 $runScript = @"
 @echo off
+cd /d "%~dp0"
 echo Starting TeslaCam Player...
 echo Access the application at: http://localhost:5000
 echo Press Ctrl+C to stop

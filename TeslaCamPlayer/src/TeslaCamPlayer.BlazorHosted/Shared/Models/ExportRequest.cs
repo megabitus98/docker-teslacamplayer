@@ -19,8 +19,8 @@ public class ExportRequest
 
     // Output settings
     public string Format { get; set; } = "mp4"; // mp4, mov
-    public int? Width { get; set; } // null => auto/original
-    public int? Height { get; set; } // null => auto/original
+    public int? Width { get; set; } // null => 1920
+    public int? Height { get; set; } // null => 1080
     public string Quality { get; set; } = "medium"; // low/medium/high
 
     // Overlays

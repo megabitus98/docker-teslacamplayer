@@ -37,13 +37,13 @@
                 <MudTooltip Text="@($"New version {_updateCheck.Latest} available — release notes")">
                     @* Plain anchor: MudLink's color class is !important and overrides the appbar text color *@
                     <a href="@_updateCheck.Url" target="_blank" style="text-decoration: none; color: inherit;">
-                        <MudText Typo="Typo.h6" Class="ml-2">@AssemblyVersion</MudText>
+                        <MudText Typo="Typo.h6" Class="ml-2">@_updateCheck?.Current</MudText>
                     </a>
                 </MudTooltip>
             }
             else
             {
-                <MudText Typo="Typo.h6" Class="ml-2">@AssemblyVersion</MudText>
+                <MudText Typo="Typo.h6" Class="ml-2">@_updateCheck?.Current</MudText>
             }
         </MudBadge>
     </MudAppBar>
@@ -54,24 +54,14 @@
         @if (_isInitialLoading)
         {
             <div class="loading-screen">
-                <MudText Typo="Typo.body1" Class="mb-2">Refreshing events...</MudText>
-                <MudProgressLinear Color="Color.Default" Indeterminate="@(_refreshStatus.Total <= 0)"
-                                    Value="@(_refreshStatus.Total > 0 ? ((double)_refreshStatus.Processed / _refreshStatus.Total) * 100d : 0)" />
-                @if (_refreshStatus.Total > 0)
-                {
-                    <MudText Typo="Typo.body2" Class="mt-2">@_refreshStatus.Processed / @_refreshStatus.Total</MudText>
-                }
-                else
-                {
-                    <MudText Typo="Typo.body2" Class="mt-2">Indexing events, this can take a while depending on how many videos there are to index!</MudText>
-                }
+                <MudProgressLinear Color="Color.Default" Indeterminate="true" />
             </div>
         }
         else
         {
             <MudDatePicker @ref="_datePicker" PickerVariant="PickerVariant.Static" IsDateDisabledFunc="IsDateDisabledFunc"
                            FirstDayOfWeek="DayOfWeek.Monday" Class="browser-date-picker" DateChanged="DatePicked"
-                           @onmousewheel="@DatePickerOnMouseWheel" />
+                           @onmousewheel="@(WithoutRender.Handle<WheelEventArgs>(DatePickerOnMouseWheel))" />
 
             <MudToolBar Class="py-2">
                 <MudTooltip Text="Refresh Events">
@@ -80,8 +70,9 @@
                 </MudTooltip>
                 @if (_enableDelete)
                 {
-                    <MudTooltip Text="Delete Selected Event">
+                    <MudTooltip Text="@(_activeClip?.Type == ClipType.Recent ? "RecentClips cannot be deleted" : "Delete Selected Event")">
                         <MudIconButton Icon="@Icons.Material.Filled.Delete" Size="Size.Small" Color="Color.Error"
+                                       Disabled="@(_activeClip?.Type == ClipType.Recent)"
                                        OnClick="@OpenDeleteConfirmationDialog" />
                     </MudTooltip>
                 }
@@ -89,13 +80,12 @@
                 <MudIconButton Icon="@Icons.Material.Filled.FilterAlt" Size="Size.Small" OnClick="@ToggleFilter" />
 
                 <MudPopover @bind-Open="_showFilter" AnchorOrigin="Origin.CenterLeft"
-                            TransformOrigin="Origin.CenterRight" Class="pa-4">
+                            TransformOrigin="Origin.CenterRight" Class="pa-4 event-filter">
                     <div class="d-flex flex-column" style="gap: 16px;">
                         <EventFilter Values="_eventFilter" ValuesChanged="EventFilterValuesChanged" />
                         <CameraFilter Values="_cameraFilter" ValuesChanged="CameraFilterValuesChanged" />
                     </div>
                 </MudPopover>
-                <MudOverlay @bind-Visible="_showFilter" OnClick="ToggleFilter" />
             </MudToolBar>
 
             @if (_refreshStatus?.IsRefreshing == true)
@@ -115,7 +105,7 @@
                 </div>
             }
 
-            <div @ref="_eventsList" class="events-list" @onscroll="EventListScrolled">
+            <div @ref="_eventsList" class="events-list" @onscroll="@(WithoutRender.Handle(EventListScrolled))">
                 <Virtualize @ref="_virtualizer" TItem="Clip" ItemSize="@EventItemHeight" ItemsProvider="@LoadClipsAsync" OverscanCount="10">
                     <ItemContent>
                         @if (context != null)
@@ -130,7 +120,7 @@
                                          height="72"
                                          loading="lazy"
                                          onerror="this.src='/img/no-thumbnail.png'" />
-                                    @if (context.IsEncrypted)
+                                    @if (context.IsEncrypted && !_unlockedEvents.Contains(context.DirectoryPath))
                                     {
                                         <div style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,0.45); border-radius: 4px;">
                                             <MudIcon Icon="@Icons.Material.Filled.Lock" Style="color: #fff;" Size="Size.Medium" />
@@ -183,6 +173,9 @@
             IsExportMode="@_isExportMode" />
     </MudMainContent>
 </MudLayout>
+
+@* Not in the drawer, whose blur would confine it to the drawer. Above the drawer (1302), below the filter (1304). *@
+<MudOverlay Visible="@_showFilter" ZIndex="1303" OnClick="ToggleFilter" />
 
 <MudOverlay Visible="@_isDecrypting" DarkBackground="true">
     <div class="d-flex flex-column align-center" style="gap: 16px;">

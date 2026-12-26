@@ -67,6 +67,13 @@ public class ExportOverlayPlanTests
         Assert.False(plan.RenderSeiHud);
     }
 
+    [Theory]
+    [InlineData(true, false, true)] // the box shows where the car is, also without the HUD
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    public void Plan_MinimapOff_TelemetryIsReadForWhatShowsIt(bool includeLocation, bool includeSeiHud, bool resampled)
+        => Assert.Equal(resampled, Plan(includeMinimap: false, includeLocation: includeLocation, includeSeiHud: includeSeiHud).ResampleSei);
+
     [Fact]
     public void Plan_NoFrontTelemetry_LegacyBox()
     {
@@ -94,6 +101,22 @@ public class ExportOverlayPlanTests
         var plan = Plan(intervals: intervals);
 
         Assert.Equal(new[] { 60d, 120d }, plan.RouteHistoryResetSeconds);
+    }
+
+    [Fact]
+    public void HudFilter_CutsTheStackedRegionsAndPlacesEachOne()
+    {
+        var filter = ExportOverlayPlanner.HudFilter(
+            "ts",
+            hudInputIndex: 8,
+            HudFrameStream.ParseRegions("700,0,520,65 4,842,192,207"),
+            "hud_overlay");
+
+        Assert.Equal(
+            ";[8:v]fps=30,setpts=N/(30*TB),split=2[hud_0][hud_1]" +
+            ";[hud_0]crop=520:65:0:0[hud_part_0];[ts][hud_part_0]overlay=700:0:shortest=1:format=rgb[hud_on_0]" +
+            ";[hud_1]crop=192:207:0:65[hud_part_1];[hud_on_0][hud_part_1]overlay=4:842:shortest=1:format=rgb[hud_overlay]",
+            filter);
     }
 
     private static ExportOverlayPlan Plan(

@@ -1,4 +1,5 @@
 using System;
+using System.Net;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web.Virtualization;
 using Microsoft.JSInterop;
@@ -8,7 +9,6 @@ using TeslaCamPlayer.BlazorHosted.Client.Helpers;
 using TeslaCamPlayer.BlazorHosted.Client.Models;
 using TeslaCamPlayer.BlazorHosted.Client.Services;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
-using System.Reflection;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -25,6 +25,9 @@ public partial class Index : ComponentBase, IAsyncDisposable
     [Inject]
     private StatusHubClient StatusHubClient { get; set; }
 
+    [Inject]
+    private ISnackbar Snackbar { get; set; }
+
     // Virtualize component reference for paginated loading
     private Virtualize<Clip> _virtualizer;
 
@@ -38,6 +41,8 @@ public partial class Index : ComponentBase, IAsyncDisposable
     private System.Timers.Timer _refreshUiTimer;
     private DateTime _ignoreDatePicked;
     private Clip _activeClip;
+    private int _activation;
+    private bool _isChoosingEvent;
 
     private ClipViewer _clipViewer;
     private bool _showFilter;
@@ -52,7 +57,6 @@ public partial class Index : ComponentBase, IAsyncDisposable
     private int _uiBlurPx = 8;
     private UpdateCheckResult _updateCheck;
     private AppSettingsResponse _appSettings;
-    private bool _pendingSetupDialog;
 
     private IDisposable _refreshStatusSubscription;
     private IDisposable _exportStatusSubscription;
@@ -72,14 +76,21 @@ public partial class Index : ComponentBase, IAsyncDisposable
         _refreshStatusSubscription ??= StatusHubClient.RegisterRefreshHandler(HandleRefreshStatusAsync);
         _exportStatusSubscription ??= StatusHubClient.RegisterExportHandler(HandleExportStatusAsync);
 
-        await StatusHubClient.EnsureConnectedAsync();
-
-        await LoadConfigAsync();
+        // The hub only reports progress: the page works without it, and does not wait for it.
+        _ = StatusHubClient.EnsureConnectedAsync();
         _ = CheckForUpdateAsync();
-        await LoadAppSettingsAsync();
-        _pendingSetupDialog = _appSettings?.NeedsSetup == true;
+        var appSettings = LoadAppSettingsAsync();
+        await LoadConfigAsync();
 
         await InitializeClipsAsync();
+
+        await appSettings;
+        // NeedsSetup alone also means "never saved here", which is how a working container with
+        // environment variables looks. Only an unusable folder is worth a dialog that cannot be closed.
+        if (_appSettings?.Settings.Any(item => item is { Key: "ClipsRootPath", IsValid: false }) == true)
+        {
+            await OpenSettingsDialogAsync(isRequiredSetup: true);
+        }
     }
 
     private async Task LoadConfigAsync()
@@ -109,10 +120,7 @@ public partial class Index : ComponentBase, IAsyncDisposable
         try
         {
             _updateCheck = await HttpClient.GetFromNewtonsoftJsonAsync<UpdateCheckResult>("Api/UpdateCheck");
-            if (_updateCheck?.UpdateAvailable == true)
-            {
-                StateHasChanged();
-            }
+            StateHasChanged();
         }
         catch
         {
@@ -134,49 +142,26 @@ public partial class Index : ComponentBase, IAsyncDisposable
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (firstRender && _pendingSetupDialog)
-        {
-            _pendingSetupDialog = false;
-            await OpenSettingsDialogAsync(isRequiredSetup: true);
-        }
-
         if (!_setDatePickerInitialDate && _activeClip != null && _datePicker != null)
         {
             _setDatePickerInitialDate = true;
-
-            // Check if there's an eventPath query parameter
-            var uri = new Uri(NavigationManager.Uri);
-            var queryParams = System.Web.HttpUtility.ParseQueryString(uri.Query);
-            var eventPath = queryParams["eventPath"];
-
-            // If eventPath is provided, try to find and open that event
-            if (!string.IsNullOrWhiteSpace(eventPath))
-            {
-                var clipToOpen = _loadedClips.Values.FirstOrDefault(c => string.Equals(c.DirectoryPath, eventPath, StringComparison.OrdinalIgnoreCase));
-                if (clipToOpen != null)
-                {
-                    await SetActiveClip(clipToOpen);
-                }
-                // Clear the query parameter from the URL after handling it
-                NavigationManager.NavigateTo("/", replace: true);
-            }
-
-            if (_activeClip != null)
-            {
-                await _datePicker.GoToDate(_activeClip.EndDate);
-            }
+            await _datePicker.GoToDate(CalendarDay(_activeClip));
         }
     }
 
     private async Task OpenDeleteConfirmationDialog()
     {
+        var clip = _activeClip; // the one the user is asked about, whatever is open when the answer comes
+        if (string.IsNullOrEmpty(clip?.DirectoryPath))
+            return;
+
         var options = new DialogOptions { CloseOnEscapeKey = true };
         var dialog = DialogService.Show<ConfirmDeleteDialog>("Confirm Delete", options);
         var result = await dialog.Result;
 
         if (!result.Cancelled)
         {
-            await DeleteEventAsync();
+            await DeleteEventAsync(clip);
         }
     }
 
@@ -226,16 +211,26 @@ public partial class Index : ComponentBase, IAsyncDisposable
         }
     }
 
-    private async Task DeleteEventAsync()
+    private async Task DeleteEventAsync(Clip clip)
     {
-        if (_activeClip != null && !string.IsNullOrEmpty(_activeClip.DirectoryPath))
+        string error;
+        try
         {
-            var response = await HttpClient.DeleteAsync($"Api/DeleteEvent?path={Uri.EscapeDataString(_activeClip.DirectoryPath)}");
+            using var response = await HttpClient.DeleteAsync($"Api/DeleteEvent?path={Uri.EscapeDataString(clip.DirectoryPath)}");
             if (response.IsSuccessStatusCode)
             {
                 await RefreshEventsAsync(true);
+                return;
             }
+
+            error = await response.ReadErrorAsync();
         }
+        catch (HttpRequestException)
+        {
+            error = "The server cannot be reached.";
+        }
+
+        await DialogService.ShowMessageBox("The event was not deleted", error);
     }
 
     private async Task ToggleFilter()
@@ -246,17 +241,16 @@ public partial class Index : ComponentBase, IAsyncDisposable
 
         // When filter closes and has changed, refresh data with new filter
         _filterChanged = false;
-        _loadedClips.Clear();
-        _activeClip = null;
-
-        await LoadAvailableDatesAsync();
-
-        if (_virtualizer != null)
+        _unlockDeclined = false;
+        await ReloadClipsAsync(waitForRunningReload: true);
+        try
         {
-            await _virtualizer.RefreshDataAsync();
+            await ScrollListToActiveClip();
         }
-
-        await InvokeAsync(StateHasChanged);
+        catch (HttpRequestException)
+        {
+            // Server not reachable: the list loads itself when it is back
+        }
     }
 
     private void EventFilterValuesChanged(EventFilterValues values)
@@ -277,12 +271,6 @@ public partial class Index : ComponentBase, IAsyncDisposable
         if (clip == null)
             return new[] { Icons.Material.Filled.QuestionMark };
 
-        // sentry_aware_object_detection
-        // user_interaction_honk
-        // user_interaction_dashcam_panel_save
-        // user_interaction_dashcam_icon_tapped
-        // sentry_aware_accel_0.532005
-
         var baseIcon = clip.Type switch
         {
             ClipType.Recent => Icons.Material.Filled.History,
@@ -294,79 +282,172 @@ public partial class Index : ComponentBase, IAsyncDisposable
         if (clip.Type == ClipType.Recent || clip.Type == ClipType.Unknown || clip.Event == null)
             return new[] { baseIcon };
 
-        var secondIcon = clip.Event.Reason switch
+        var secondIcon = EventKinds.Of(clip.Type, clip.Event.Reason) switch
         {
-            CamEvents.SentryAwareObjectDetection => Icons.Material.Filled.Animation,
-            CamEvents.UserInteractionHonk => Icons.Material.Filled.Campaign,
-            CamEvents.UserInteractionDashcamPanelSave => Icons.Material.Filled.Archive,
-            CamEvents.UserInteractionDashcamIconTapped => Icons.Material.Filled.Archive,
+            EventKind.SentryObjectDetection => Icons.Material.Filled.Animation,
+            EventKind.SentryAcceleration => Icons.Material.Filled.OpenWith,
+            EventKind.DashcamHonk => Icons.Material.Filled.Campaign,
+            EventKind.DashcamSaved => Icons.Material.Filled.Archive,
             _ => null
         };
-
-        if (!string.IsNullOrEmpty(clip.Event.Reason) && clip.Event.Reason.StartsWith(CamEvents.SentryAwareAccelerationPrefix))
-            secondIcon = Icons.Material.Filled.OpenWith;
 
         return secondIcon == null ? new[] { baseIcon } : new[] { baseIcon, secondIcon };
     }
 
+    /// <summary>Opens the event, unless another one is opened before this one is ready.</summary>
     private async Task SetActiveClip(Clip clip)
     {
+        var activation = ++_activation;
+        _isDecrypting = false; // for the event that is overtaken by this one
         if (clip is { IsEncrypted: true })
         {
-            var prepared = await PrepareEncryptedClipAsync(clip);
-            if (prepared == null)
-                return; // needs connect / failed — keep current selection
-
-            clip = prepared;
+            clip = await PrepareEncryptedClipAsync(clip);
+            if (clip == null || activation != _activation)
+                return; // needs connect / failed / overtaken: keep the current selection
         }
 
+        _unlockDeclined = false;
+        _isChoosingEvent = false; // it is chosen; loading it takes long on a slow disk
         _activeClip = clip;
-        await _clipViewer.SetClipAsync(_activeClip);
-        _ignoreDatePicked = clip.StartDate.Date;
-        _datePicker.Date = clip.StartDate.Date;
+        _ignoreDatePicked = CalendarDay(clip);
+        _datePicker.Date = CalendarDay(clip); // renders the page before it returns, but only when the day changes
+        StateHasChanged();
+        if (activation == _activation)
+        {
+            await _clipViewer.SetClipAsync(clip);
+        }
     }
 
-    private async Task PreviousButtonClicked()
+    // The list is sorted newest first: older = higher index
+    private Task PreviousButtonClicked()
+        => OpenNeighbourAsync(1);
+
+    private Task NextButtonClicked()
+        => OpenNeighbourAsync(-1);
+
+    private async Task OpenNeighbourAsync(int offset)
     {
-        if (_activeClip == null)
+        try
+        {
+            // Where an event was that is not in the list any more, there is now the first one that is not newer
+            var index = _activeClip == null ? 0
+                : await FindActiveIndexAsync() is { } active ? active + offset
+                : await CountNewerEventsAsync() + Math.Min(0, offset);
+            await OpenAndShowAsync(await GetRowAsync(index));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            // Server not reachable: stay on the current event
+        }
+    }
+
+    private async Task OpenAndShowAsync(Clip clip)
+    {
+        if (clip == null)
             return;
 
-        // Find current index and go to next one (older = higher index since sorted by date desc)
-        var activePathPrev = _activeClip?.DirectoryPath;
-        var currentIndex = _loadedClips.FirstOrDefault(kvp => kvp.Value.DirectoryPath == activePathPrev).Key;
-        var nextIndex = currentIndex + 1;
-
-        if (_loadedClips.TryGetValue(nextIndex, out var previous))
-        {
-            await SetActiveClip(previous);
-            await ScrollListToActiveClip();
-        }
+        await SetActiveClip(clip);
+        await ScrollListToActiveClip();
     }
 
-    private async Task NextButtonClicked()
+    /// <summary>
+    /// Opens the first event when none is open yet, and a neighbour when the open one was deleted or filtered out.
+    /// Not a job for the list: that loads nothing while it cannot be seen, which on a phone is until the menu is opened.
+    /// </summary>
+    private async Task KeepEventOpenAsync()
     {
-        if (_activeClip == null)
+        if (_isInitialLoading || _isChoosingEvent || _unlockDeclined)
             return;
 
-        // Find current index and go to previous one (newer = lower index since sorted by date desc)
-        var activePathNext = _activeClip?.DirectoryPath;
-        var currentIndex = _loadedClips.FirstOrDefault(kvp => kvp.Value.DirectoryPath == activePathNext).Key;
-        var prevIndex = currentIndex - 1;
-
-        if (prevIndex >= 0 && _loadedClips.TryGetValue(prevIndex, out var next))
+        _isChoosingEvent = true;
+        try
         {
-            await SetActiveClip(next);
-            await ScrollListToActiveClip();
+            if (_activeClip == null && await OpenLinkedEventAsync())
+                return;
+
+            var activation = _activation;
+            var clip = _activeClip == null ? await GetRowAsync(0) : await FindReplacementAsync();
+            if (activation == _activation) // or the user has opened another one meanwhile
+                await OpenAndShowAsync(clip);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Opening an event failed: {ex.Message}");
+            _ = ReloadAfterFailureAsync();
+        }
+        finally
+        {
+            _isChoosingEvent = false;
         }
     }
 
-    public string AssemblyVersion
+    /// <summary>The nearest event when the open one is not in the list any more, or else null.</summary>
+    private async Task<Clip> FindReplacementAsync()
     {
-        get
-        {
-            return Assembly.GetExecutingAssembly().GetName().Version.ToString();
-        }
+        if (await FindActiveIndexAsync() != null)
+            return null;
+
+        var index = await CountNewerEventsAsync(); // in its place there is now the next older one
+        return await GetRowAsync(index) ?? await GetRowAsync(index - 1);
     }
+
+    /// <summary>Opens the event of an ?eventPath= link, which counts once. False when there is none in the library.</summary>
+    private async Task<bool> OpenLinkedEventAsync()
+    {
+        var eventPath = System.Web.HttpUtility.ParseQueryString(new Uri(NavigationManager.Uri).Query)["eventPath"];
+        if (string.IsNullOrWhiteSpace(eventPath))
+            return false;
+
+        var isInLibrary = await OpenEventAsync(eventPath);
+        NavigationManager.NavigateTo("/", replace: true);
+        return isInLibrary;
+    }
+
+    /// <summary>Opens the event in this folder, wherever it is in the list. False when it is not in the library.</summary>
+    private async Task<bool> OpenEventAsync(string directoryPath)
+    {
+        using var response = await HttpClient.GetAsync($"Api/GetClip?path={Uri.EscapeDataString(directoryPath)}");
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest)
+        {
+            Snackbar.Add("This event is no longer in the library.", Severity.Warning);
+            return false;
+        }
+
+        response.EnsureSuccessStatusCode();
+        var clip = await response.ReadFromNewtonsoftJsonAsync<Clip>();
+        await SetActiveClip(clip);
+        if (_activeClip?.DirectoryPath != clip.DirectoryPath)
+            return true; // not unlocked
+
+        if (await FindActiveIndexAsync() == null)
+        {
+            _eventFilter = new EventFilterValues(); // the filter hides the event
+            await ReloadClipsAsync(waitForRunningReload: true);
+        }
+        else if (_totalClipCount == 0 && _virtualizer != null)
+        {
+            await _virtualizer.RefreshDataAsync(); // a list that is still empty cannot scroll
+            StateHasChanged();
+        }
+
+        await ScrollListToActiveClip();
+        return true;
+    }
+
+    private async Task<int?> FindActiveIndexAsync()
+    {
+        if (LoadedIndexOf(_activeClip) is { } loaded)
+            return loaded;
+
+        // Its row is not loaded, for example because a refresh dropped the loaded rows. Events that share the
+        // last minute follow each other; the page is wide enough to hold them.
+        await LoadPageAsync(Math.Max(0, await CountNewerEventsAsync() - 1), 6);
+        return LoadedIndexOf(_activeClip);
+    }
+
+    // Events are sorted by the start of their last minute, so this is also the row number of the open event.
+    private async Task<int> CountNewerEventsAsync()
+        => (await LoadPageAsync(0, 1, fromDate: _activeClip.Segments[^1].StartDate.AddTicks(1))).TotalCount;
 
     public async ValueTask DisposeAsync()
     {

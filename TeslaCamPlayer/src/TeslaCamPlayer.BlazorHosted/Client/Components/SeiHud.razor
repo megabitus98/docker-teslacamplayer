@@ -18,11 +18,15 @@
     [Parameter]
     public string SpeedUnit { get; set; } = "kmh";
 
+    /// <summary>The HUD was (re)created: <see cref="Instance"/> is ready to be fed.</summary>
+    [Parameter]
+    public EventCallback InstanceChanged { get; set; }
+
+    public IJSObjectReference Instance => _hudInstance;
+
     private ElementReference _hudContainerRef;
     private IJSObjectReference _hudModule;
     private IJSObjectReference _hudInstance;
-    private DotNetObjectReference<SeiHud> _objRef;
-    private object _currentSeiData;
     private string _currentSpeedUnit;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -41,24 +45,19 @@
         }
 
         await ReinitializeHudAsync();
-        if (_currentSeiData != null)
-        {
-            await UpdateSeiDataAsync(_currentSeiData);
-        }
     }
 
     private async Task InitializeHudAsync()
     {
         try
         {
-            _objRef ??= DotNetObjectReference.Create(this);
-
             _hudModule ??= await JsRuntime.InvokeAsync<IJSObjectReference>(
-                "import", "./js/dashcam/sei-hud-interop.js?v=0.6.0");
+                "import", "./js/dashcam/sei-hud-interop.js?v=0.7.0");
 
             _hudInstance = await _hudModule.InvokeAsync<IJSObjectReference>(
-                "initializeSeiHud", _hudContainerRef, _objRef, SpeedUnit);
+                "initializeSeiHud", _hudContainerRef, SpeedUnit);
             _currentSpeedUnit = SpeedUnit;
+            await InstanceChanged.InvokeAsync();
         }
         catch (Exception ex)
         {
@@ -81,26 +80,6 @@
         await InitializeHudAsync();
     }
 
-    public async ValueTask UpdateSeiDataAsync(object seiData)
-    {
-        _currentSeiData = seiData;
-
-        if (_hudInstance != null)
-        {
-            try
-            {
-                await _hudInstance.InvokeVoidAsync("updateTelemetry", seiData);
-            }
-            catch { }
-        }
-    }
-
-    [JSInvokable]
-    public Task<object> GetCurrentTelemetry()
-    {
-        return Task.FromResult(_currentSeiData);
-    }
-
     public async Task ToggleVisibilityAsync()
     {
         IsVisible = !IsVisible;
@@ -117,8 +96,6 @@
 
             if (_hudModule != null)
                 await _hudModule.DisposeAsync();
-
-            _objRef?.Dispose();
         }
         catch { }
     }

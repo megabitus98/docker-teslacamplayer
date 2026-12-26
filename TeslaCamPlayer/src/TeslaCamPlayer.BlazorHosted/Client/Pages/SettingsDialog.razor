@@ -4,7 +4,7 @@
 @using TeslaCamPlayer.BlazorHosted.Shared.Models
 @inject HttpClient HttpClient
 
-<MudDialog Class="pa-2">
+<MudDialog DefaultFocus="DefaultFocus.Element" Class="pa-2">
     <DialogContent>
         @if (IsRequiredSetup)
         {
@@ -148,24 +148,17 @@
     private readonly Dictionary<string, string> _values = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _fieldErrors = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _resetKeys = new(StringComparer.OrdinalIgnoreCase);
-    private bool _initialized;
     private bool _saving;
     private string _errorMessage;
     private TeslaConnectionStatus _teslaStatus;
 
-    protected override void OnParametersSet()
+    // Not in OnParametersSet: that runs only after OnInitializedAsync, which can wait a minute for Tesla's servers.
+    protected override void OnInitialized()
     {
-        if (_initialized || Settings?.Settings == null)
-        {
-            return;
-        }
-
-        foreach (var item in Settings.Settings)
+        foreach (var item in Settings?.Settings ?? Array.Empty<AppSettingItem>())
         {
             _values[item.Key] = item.EffectiveValue ?? item.BaselineValue ?? string.Empty;
         }
-
-        _initialized = true;
     }
 
     protected override async Task OnInitializedAsync()
@@ -254,7 +247,8 @@
 
         var request = new SaveAppSettingsRequest
         {
-            Values = Settings.Settings.ToDictionary(
+            // An untouched token stays out: another tab may have stored a new one since this dialog was opened.
+            Values = Settings.Settings.Where(item => !item.IsSecret || _resetKeys.Contains(item.Key) || GetValue(item.Key) != item.EffectiveValue).ToDictionary(
                 item => item.Key,
                 item => _resetKeys.Contains(item.Key) ? null : GetValue(item.Key),
                 StringComparer.OrdinalIgnoreCase),

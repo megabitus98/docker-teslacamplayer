@@ -67,7 +67,7 @@
 
         public void CheckedChanged()
         {
-            IsChecked = !IsChecked;
+            IsChecked = IsCheckedState() != true;
             if (HasChild)
             {
                 foreach (var child in TreeItems)

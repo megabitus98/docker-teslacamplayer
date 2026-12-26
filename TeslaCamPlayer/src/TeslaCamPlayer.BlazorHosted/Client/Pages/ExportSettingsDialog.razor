@@ -1,6 +1,6 @@
 @using MudBlazor
 
-<MudDialog Class="pa-2" MaxWidth="MaxWidth.Medium" FullWidth="true">
+<MudDialog DefaultFocus="DefaultFocus.Element" Class="pa-2" MaxWidth="MaxWidth.Medium" FullWidth="true">
     <DialogContent>
         <div class="mt-2">
             <div class="d-flex flex-column" style="gap: 12px;">
@@ -9,7 +9,7 @@
                     <MudSelectItem Value='@("mov")'>MOV (H.264)</MudSelectItem>
                 </MudSelect>
                 <MudSelect T="string" Label="Resolution" @bind-Value="Resolution">
-                    <MudSelectItem Value='@("original")'>Original (auto)</MudSelectItem>
+                    <MudSelectItem Value='@("original")'>Auto (1920 x 1080)</MudSelectItem>
                     <MudSelectItem Value='@("1280x720")'>1280 x 720</MudSelectItem>
                     <MudSelectItem Value='@("1920x1080")'>1920 x 1080</MudSelectItem>
                     <MudSelectItem Value='@("2560x1440")'>2560 x 1440</MudSelectItem>

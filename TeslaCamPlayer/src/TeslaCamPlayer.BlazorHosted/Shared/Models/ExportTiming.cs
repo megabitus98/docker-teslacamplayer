@@ -1,26 +1,36 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 
 namespace TeslaCamPlayer.BlazorHosted.Shared.Models;
 
 /// <summary>
-/// Frame-grid arithmetic for the export pipeline. ffmpeg emits whole frames, so a chunk of D seconds
-/// at F fps occupies ceil(F*D) frames — slightly more output time than D. Getting this wrong is silent:
-/// the HUD overlay runs with shortest=1, so a HUD that comes out shorter than the video trims the video
-/// and ffmpeg still exits 0.
+/// Frame-grid arithmetic for the export pipeline. ffmpeg emits whole frames, and rounding every chunk by itself
+/// adds up: after ten one-minute chunks the overlays were 0.2 s away from the picture. So all cameras and the
+/// overlays share one grid, on which only the running position is rounded.
 /// </summary>
 public static class ExportTiming
 {
-    /// <summary>Output time a chunk of <paramref name="duration"/> actually occupies once snapped to the frame grid.</summary>
-    public static double ChunkOutputSeconds(double duration, double fps)
-        => fps <= 0 ? duration : Math.Ceiling(duration * fps) / fps;
+    public const int FrameRate = 30;
+
+    /// <summary>Whole frames for every chunk, in output order. A chunk shorter than half a frame can get none.</summary>
+    public static int[] ChunkFrames(IEnumerable<double> durations)
+    {
+        double elapsed = 0;
+        var framesSoFar = 0;
+        return durations.Select(duration =>
+        {
+            elapsed += duration;
+            var frames = (int)Math.Round(elapsed * FrameRate) - framesSoFar;
+            framesSoFar += frames;
+            return frames;
+        }).ToArray();
+    }
 
     /// <summary>
-    /// How long the HUD frame sequence must be to cover a video built from <paramref name="chunkCount"/>
-    /// chunks totalling <paramref name="totalSeconds"/>.
-    /// The video is sum(ceil(fps*Di)) frames and the HUD is ceil(fps*sum(Di)); since sum(ceil(x)) >= ceil(sum(x))
-    /// the video is otherwise always the longer input. sum(ceil(fps*Di)) &lt;= fps*total + n bounds the gap at
-    /// n frames, so n/fps seconds of slack always makes the HUD the shorter input.
+    /// How long the overlay sequence must be for a video of <paramref name="outputSeconds"/>. The overlay is applied
+    /// with shortest=1: if it came out shorter than the video, ffmpeg would cut the video and still exit 0.
     /// </summary>
-    public static double HudDurationSeconds(double totalSeconds, int chunkCount, double fps)
-        => fps <= 0 ? totalSeconds : totalSeconds + Math.Max(0, chunkCount) / fps;
+    public static double HudDurationSeconds(double outputSeconds)
+        => outputSeconds + 1d / FrameRate;
 }

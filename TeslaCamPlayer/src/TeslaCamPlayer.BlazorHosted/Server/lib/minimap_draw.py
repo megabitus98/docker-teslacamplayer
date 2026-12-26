@@ -9,10 +9,11 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from hud_renderer import CJK_FONT, needs_cjk_font
 from minimap_tiles import RoadFeature, lonlat_to_world
 
 
@@ -28,6 +29,7 @@ DRIVABLE_ROAD_CLASSES = MAJOR_ROAD_CLASSES | {
 }
 MAX_ROUTE_EDGES_PER_FRAME = 1024
 ROUTE_GEOMETRY_QUANTIZATION_PIXELS = 1.5
+MINIMUM_STREET_FONT_SIZE = 8
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,7 @@ def select_cross_street_labels(
     return ranked[: max(0, maximum)]
 
 
+@lru_cache(maxsize=None)
 def abbreviate_street_name(name: str | None) -> str:
     value = (name or "").strip()
     replacements = (
@@ -230,6 +233,51 @@ class MinimapRenderer:
         self.last_route_seconds: float | None = None
         self.history_floor_seconds = float("-inf")
 
+    def region(self) -> tuple[int, int, int, int]:
+        """The part of the frame render_into can draw on, as (x, y, width, height)."""
+        x, y, plate_y, plate_height = self._layout(self.show_coordinates)
+        plate_x, plate_width = self._plate_span(x, self.show_coordinates)
+        # A name too long for the plate at the smallest font size runs over both edges.
+        names = {feature.name for feature in self.road_features if feature.name}
+        names.add(self.fallback_street)
+        text_width = max(
+            _load_font(MINIMUM_STREET_FONT_SIZE, bold=True, cjk=needs_cjk_font(name)).getlength(name)
+            for name in names
+        )
+        overrun = max(0, math.ceil((text_width - plate_width) / 2) + 2)
+        left = max(0, min(x, plate_x - overrun))
+        right = min(
+            self.frame_width,
+            max(x + self.diameter, plate_x + plate_width + 1 + overrun),
+        )
+        bottom = min(self.frame_height, plate_y + plate_height + 1)
+        return left, y, right - left, bottom - y
+
+    def _layout(self, with_coordinates: bool) -> tuple[int, int, int, int]:
+        """Disc x and y, plate y, plate height."""
+        single_line_height = max(24, int(round(self.diameter * 0.135)))
+        plate_height = (
+            max(single_line_height + 14, int(round(self.diameter * 0.22)))
+            if with_coordinates
+            else single_line_height
+        )
+        margin = max(10, int(round(self.frame_height * 0.018)))
+        y = max(
+            margin,
+            self.frame_height - self.diameter - plate_height - margin * 2,
+        )
+        return margin, y, y + self.diameter + max(4, margin // 3), plate_height
+
+    def _plate_span(self, x: int, with_coordinates: bool) -> tuple[int, int]:
+        """Plate x and width."""
+        width_ratio = 1.18 if with_coordinates else 0.94
+        plate_width = min(
+            max(1, self.frame_width - 2),
+            int(round(self.diameter * width_ratio)),
+        )
+        plate_x = x + (self.diameter - plate_width) // 2
+        return max(1, min(plate_x, self.frame_width - plate_width - 1)), plate_width
+
     def render(self, frame_index: int, telemetry: dict | None) -> Image.Image:
         frame = Image.new(
             "RGBA",
@@ -294,24 +342,9 @@ class MinimapRenderer:
         self.last_route_seconds = route_seconds
 
         coordinate_text = self._coordinate_text(telemetry)
-        single_line_height = max(24, int(round(self.diameter * 0.135)))
-        plate_height = (
-            max(single_line_height + 14, int(round(self.diameter * 0.22)))
-            if coordinate_text
-            else single_line_height
-        )
-        margin = max(10, int(round(self.frame_height * 0.018)))
-        x = margin
-        y = self.frame_height - self.diameter - plate_height - margin * 2
-        frame.alpha_composite(local_disc, (x, max(margin, y)))
-        self._draw_plate(
-            frame,
-            x,
-            max(margin, y) + self.diameter + max(4, margin // 3),
-            self.diameter,
-            plate_height,
-            coordinate_text,
-        )
+        x, y, plate_y, plate_height = self._layout(bool(coordinate_text))
+        frame.alpha_composite(local_disc, (x, y))
+        self._draw_plate(frame, x, plate_y, plate_height, coordinate_text)
         return frame
 
     def _update_camera(
@@ -484,6 +517,7 @@ class MinimapRenderer:
             float(road_theme.get("minorOpacity", 0.1)),
         )
 
+        project = self._projection(draw_size)
         for feature in features:
             if feature.layer != "transportation" or feature.road_class not in DRIVABLE_ROAD_CLASSES:
                 continue
@@ -491,7 +525,7 @@ class MinimapRenderer:
             width = max(1, int(round((1.7 if major else 1.0) * scale)))
             color = major_color if major else minor_color
             for line in feature.lines:
-                points = [self._project(point, draw_size) for point in line]
+                points = project(line)
                 if len(points) >= 2:
                     draw.line(points, fill=color, width=width, joint="curve")
 
@@ -516,12 +550,10 @@ class MinimapRenderer:
             history_seconds,
         )
 
+        project = self._projection(draw_size)
         for edge in edge_indices:
             draw.line(
-                (
-                    self._project(edge.before_world, draw_size),
-                    self._project(edge.after_world, draw_size),
-                ),
+                project((edge.before_world, edge.after_world)),
                 fill=route_color,
                 width=route_width,
             )
@@ -557,10 +589,7 @@ class MinimapRenderer:
             )
             if opacity > 0:
                 draw.line(
-                    (
-                        self._project(before.world, draw_size),
-                        self._project(after.world, draw_size),
-                    ),
+                    project((before.world, after.world)),
                     fill=(255, 255, 255, int(round(255 * opacity))),
                     width=max(2, route_width - max(1, int(round(scale)))),
                 )
@@ -575,6 +604,7 @@ class MinimapRenderer:
         nearest_distance = float("inf")
         candidates: list[LabelCandidate] = []
         marker_radius = draw_size * 0.13
+        project = self._projection(draw_size)
 
         for feature in features:
             if (
@@ -584,7 +614,7 @@ class MinimapRenderer:
             ):
                 continue
             for line in feature.lines:
-                screen_line = [self._project(point, draw_size) for point in line]
+                screen_line = project(line)
                 if len(screen_line) < 2:
                     continue
                 distance, anchor, angle = _line_distance_anchor(screen_line, center)
@@ -629,7 +659,6 @@ class MinimapRenderer:
             8 * SUPERSAMPLE,
             int(round(float(label_theme.get("fontSizePixels", 9.5)) * scale)),
         )
-        font = _load_font(font_size, bold=False)
         text_color = _parse_color(
             label_theme.get("color", "rgba(255,255,255,0.9)")
         )
@@ -662,7 +691,7 @@ class MinimapRenderer:
                 candidate.name,
                 candidate.anchor,
                 candidate.angle,
-                font,
+                _load_font(font_size, bold=False, cjk=needs_cjk_font(candidate.name)),
                 text_color,
                 halo_color,
                 halo_width,
@@ -775,7 +804,6 @@ class MinimapRenderer:
         frame: Image.Image,
         x: int,
         y: int,
-        width: int,
         height: int,
         coordinate_text: str | None = None,
     ) -> None:
@@ -783,13 +811,7 @@ class MinimapRenderer:
         if not street:
             return
         draw = ImageDraw.Draw(frame)
-        width_ratio = 1.18 if coordinate_text else 0.94
-        plate_width = min(
-            max(1, frame.width - 2),
-            int(round(width * width_ratio)),
-        )
-        plate_x = x + (width - plate_width) // 2
-        plate_x = max(1, min(plate_x, frame.width - plate_width - 1))
+        plate_x, plate_width = self._plate_span(x, bool(coordinate_text))
         draw.rounded_rectangle(
             (plate_x, y, plate_x + plate_width, y + height),
             radius=max(6, height // 3),
@@ -1105,24 +1127,41 @@ class MinimapRenderer:
             world=(world_x, world_y),
         )
 
-    def _project(
+    def _projection(
         self,
-        world: tuple[float, float],
         draw_size: int,
-    ) -> tuple[float, float]:
-        center = self.center_world or world
+    ) -> Callable[[Sequence[tuple[float, float]]], list[tuple[float, float]]]:
+        """World to disc pixels for the current camera, for a whole line at a time."""
+        center_x, center_y = self.center_world or (0.0, 0.0)
         world_pixels = (
             256.0
             * (2 ** int(self.theme.get("virtualZoom", 15)))
             * SUPERSAMPLE
         )
-        delta_x = _wrapped_world_delta(world[0], center[0]) * world_pixels
-        delta_y = (world[1] - center[1]) * world_pixels
         angle = math.radians(-(self.bearing or 0))
-        rotated_x = delta_x * math.cos(angle) - delta_y * math.sin(angle)
-        rotated_y = delta_x * math.sin(angle) + delta_y * math.cos(angle)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
         center_pixel = draw_size / 2
-        return center_pixel + rotated_x, center_pixel + rotated_y
+
+        def project(line: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+            points = []
+            for world_x, world_y in line:
+                delta_x = world_x - center_x
+                if delta_x > 0.5:
+                    delta_x -= 1.0
+                elif delta_x < -0.5:
+                    delta_x += 1.0
+                delta_x *= world_pixels
+                delta_y = (world_y - center_y) * world_pixels
+                points.append(
+                    (
+                        center_pixel + (delta_x * cosine - delta_y * sine),
+                        center_pixel + (delta_x * sine + delta_y * cosine),
+                    )
+                )
+            return points
+
+        return project
 
 
 def load_theme(path: str | None = None) -> dict:
@@ -1226,17 +1265,15 @@ def _radial_mask(size: int, opaque_radius: float) -> Image.Image:
     return mask
 
 
-def _draw_rotated_text(
-    destination: Image.Image,
+@lru_cache(maxsize=64)
+def _text_label(
     text: str,
-    anchor: tuple[float, float],
-    angle: float,
     font: ImageFont.ImageFont,
     fill: tuple[int, int, int, int],
     stroke_fill: tuple[int, int, int, int],
     stroke_width: int,
-) -> None:
-    probe = ImageDraw.Draw(destination)
+) -> Image.Image:
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     box = probe.textbbox(
         (0, 0),
         text,
@@ -1256,6 +1293,20 @@ def _draw_rotated_text(
         stroke_width=stroke_width,
         stroke_fill=stroke_fill,
     )
+    return label
+
+
+def _draw_rotated_text(
+    destination: Image.Image,
+    text: str,
+    anchor: tuple[float, float],
+    angle: float,
+    font: ImageFont.ImageFont,
+    fill: tuple[int, int, int, int],
+    stroke_fill: tuple[int, int, int, int],
+    stroke_width: int,
+) -> None:
+    label = _text_label(text, font, fill, stroke_fill, stroke_width)
     rotated = label.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=True)
     destination.alpha_composite(
         rotated,
@@ -1350,7 +1401,7 @@ def _with_opacity(
 
 
 @lru_cache(maxsize=32)
-def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+def _load_font(size: int, bold: bool = False, cjk: bool = False) -> ImageFont.ImageFont:
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         if bold
@@ -1360,6 +1411,8 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
         if bold
         else "/usr/share/fonts/TTF/DejaVuSans.ttf",
     ]
+    if cjk:
+        candidates.insert(0, CJK_FONT)
     for path in candidates:
         try:
             return ImageFont.truetype(path, size)
@@ -1368,20 +1421,22 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=256)
 def _fitting_font(
     text: str,
     start_size: int,
     maximum_width: int,
     bold: bool = True,
-    minimum_size: int = 8,
+    minimum_size: int = MINIMUM_STREET_FONT_SIZE,
 ) -> ImageFont.ImageFont:
     minimum_size = max(1, minimum_size)
+    cjk = needs_cjk_font(text)
     for size in range(start_size, minimum_size - 1, -1):
-        font = _load_font(size, bold=bold)
+        font = _load_font(size, bold=bold, cjk=cjk)
         box = font.getbbox(text)
         if box[2] - box[0] <= maximum_width:
             return font
-    return _load_font(minimum_size, bold=bold)
+    return _load_font(minimum_size, bold=bold, cjk=cjk)
 
 
 def _center_text(
@@ -1412,6 +1467,7 @@ def _pick_number(
     return default
 
 
+@lru_cache(maxsize=None)
 def _street_key(name: str | None) -> str:
     return re.sub(r"\s+", " ", (name or "").strip()).casefold()
 

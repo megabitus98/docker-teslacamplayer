@@ -5,10 +5,10 @@ public enum DecryptStatus
     /// <summary>Every cloud-keyed clip in the event is decrypted and cached.</summary>
     Success,
 
-    /// <summary>The folder held no encrypted, cloud-decryptable clips.</summary>
+    /// <summary>The folder held no encrypted clips.</summary>
     NothingToDecrypt,
 
-    /// <summary>Some clips decrypted, but at least one failed (e.g. ownership error).</summary>
+    /// <summary>At least one clip failed (e.g. ownership error, or no account key).</summary>
     PartialErrors
 }
 
@@ -30,6 +30,9 @@ public interface IClipDecryptionService
 
     /// <summary>Maps a source clip path to its decrypted cache path (whether or not it exists yet).</summary>
     string GetCachePathFor(string sourcePath);
+
+    /// <summary>Deletes the decrypted copies of an event, for when the event itself was deleted.</summary>
+    void RemoveCachedEvent(string eventDir);
 
     /// <summary>True when the path is inside the decrypted cache directory (used to allow serving it).</summary>
     bool IsCachePath(string fullPath);

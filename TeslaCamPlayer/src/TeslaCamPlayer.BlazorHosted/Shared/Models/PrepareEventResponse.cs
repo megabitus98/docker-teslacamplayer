@@ -12,6 +12,7 @@ public class PrepareEventResponse
     /// <summary>NotConnected | RefreshFailed | DecryptFailed — null on success.</summary>
     public string ErrorCode { get; set; }
 
+    /// <summary>For the user. Also set on success when some files of the event could not be decrypted.</summary>
     public string ErrorMessage { get; set; }
 
     public Clip Clip { get; set; }

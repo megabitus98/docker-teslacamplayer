@@ -4,7 +4,7 @@ services:
     # image: megabitus/teslacamplayer:1.0.7
     build:
       context: .
-      dockerfile: Dockerfile.aarch64
+      dockerfile: Dockerfile # for x86-64 and arm64
     container_name: teslacamplayer
     environment:
       - TZ=Europe/Bucharest
@@ -20,11 +20,12 @@ services:
       # Decrypt encrypted TeslaCam clips (firmware 2026.20+). Obtain a refresh token once with the
       # tesla-dashcam-decrypt tool and put it in a local .env (see .env.example). Optional.
       - TESLA_REFRESH_TOKEN=${TESLA_REFRESH_TOKEN:-}
+      - TESLA_ACCESS_TOKEN=${TESLA_ACCESS_TOKEN:-}
       - DECRYPTED_CACHE_PATH=/config/decrypted
       - DECRYPTED_CACHE_MAX_GB=10
     volumes:
       - appdata:/config
-      - /Users/megabitus/Movies/TeslaCam:/media
+      - ${TESLACAM_PATH:-/Users/megabitus/Movies/TeslaCam}:/media # your TeslaCam folder: set TESLACAM_PATH in .env
       # - /Volumes/TeslaCam/TeslaCam:/media
       - exportdata:/export
     ports:

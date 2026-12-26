@@ -1,6 +1,8 @@
 using Google.Protobuf;
+using Microsoft.Win32.SafeHandles;
 using Serilog;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using TeslaCamPlayer.BlazorHosted.Server.Models;
@@ -10,83 +12,143 @@ namespace TeslaCamPlayer.BlazorHosted.Server.Services;
 
 public class SeiParserService : ISeiParserService
 {
-    public List<SeiMetadata> ExtractSeiMessages(string videoFilePath)
+    // Telemetry sits at the head of every frame, 13-35 KB apart. Reading only those heads costs one disk request
+    // per frame (2,150 for a one-minute file, 21 s at 100 IOPS); reading straight through in large chunks passes
+    // over the same tracks in a few dozen.
+    private const int ScanBufferSize = 1024 * 1024;
+
+    // SPS + PPS + telemetry take under 200 bytes, a dropped frame's telemetry about 100 more.
+    private const int FrameHeadSize = 2048;
+
+    // Finds every drive of 5 s or longer. In small batches: file reads block thread pool threads, which the video
+    // responses need too.
+    private const int ProbeIntervalSeconds = 4;
+    private const int ProbeBatchSize = 4;
+
+    private const int MaxMissingFrames = 3;
+
+    public async Task<SeiTelemetry> ReadTelemetryAsync(string videoFilePath, CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(videoFilePath))
-        {
-            Log.Warning("Video file not found for SEI extraction: {Path}", videoFilePath);
-            return new List<SeiMetadata>();
-        }
-
-        var messages = new List<SeiMetadata>();
-
+        Mp4SampleTable table;
         try
         {
-            using var fs = new FileStream(videoFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var reader = new BinaryReader(fs);
-
-            // Find mdat box
-            var mdatOffset = FindMdatBox(reader);
-            if (mdatOffset < 0)
-            {
-                Log.Debug("No mdat box found in {Path}", videoFilePath);
-                return messages;
-            }
-
-            reader.BaseStream.Seek(mdatOffset, SeekOrigin.Begin);
-            var mdatBoxSize = ReadUInt32BigEndian(reader);
-            reader.BaseStream.Seek(4, SeekOrigin.Current); // Skip "mdat" fourcc
-
-            var mdatDataSize = mdatBoxSize - 8; // Subtract header size
-            long endPosition = reader.BaseStream.Position + mdatDataSize;
-
-            // Parse NAL units within mdat
-            while (reader.BaseStream.Position + 4 < endPosition)
-            {
-                var nalSize = ReadUInt32BigEndian(reader);
-
-                if (nalSize < 2 || reader.BaseStream.Position + nalSize > endPosition)
-                {
-                    if (nalSize > 0 && nalSize < 1000000) // Sanity check
-                    {
-                        reader.BaseStream.Seek(nalSize, SeekOrigin.Current);
-                    }
-                    continue;
-                }
-
-                var nalStartPos = reader.BaseStream.Position;
-                var nalHeader = reader.ReadByte();
-                var nalType = nalHeader & 0x1F;
-                var payloadType = nalSize > 1 ? reader.ReadByte() : (byte)0;
-
-                // NAL type 6 = SEI, payload type 5 = user data unregistered
-                if (nalType == 6 && payloadType == 5)
-                {
-                    reader.BaseStream.Seek(nalStartPos, SeekOrigin.Begin);
-                    var nalData = new byte[nalSize];
-                    reader.Read(nalData, 0, (int)nalSize);
-
-                    var sei = DecodeSei(nalData);
-                    if (sei != null)
-                    {
-                        messages.Add(sei);
-                    }
-                }
-
-                reader.BaseStream.Seek(nalStartPos + nalSize, SeekOrigin.Begin);
-            }
-
-            Log.Information("Extracted {Count} SEI messages from {Path}", messages.Count, videoFilePath);
+            table = await Mp4SampleTable.ReadAsync(videoFilePath, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (InvalidDataException ex)
         {
-            Log.Error(ex, "SEI extraction error for {Path}", videoFilePath);
+            Log.Warning("No telemetry from {Path}, it has no usable sample table: {Reason}", videoFilePath, ex.Message);
+            return new SeiTelemetry([], null);
         }
 
-        return messages;
+        using var handle = File.OpenHandle(
+            videoFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+        if (!await HasTelemetryAsync(handle, table, cancellationToken).ConfigureAwait(false))
+        {
+            return new SeiTelemetry([], null);
+        }
+
+        var frames = ScanFrames(handle, table, cancellationToken);
+        Log.Information("Read the telemetry of {Count} frames from {Path}", frames.Count(frame => frame != null), videoFilePath);
+        FillShortGaps(frames);
+        return new SeiTelemetry(frames, table.BuildTimeline());
     }
 
-    private SeiMetadata DecodeSei(byte[] nalData)
+    // Now and then a drive has a frame or two without telemetry. Longer gaps mean that the car was parked.
+    private static void FillShortGaps(List<SeiMetadata> frames)
+    {
+        for (var frame = 1; frame < frames.Count; frame++)
+        {
+            if (frames[frame] == null && frames[frame - 1] != null &&
+                frames.Skip(frame + 1).Take(MaxMissingFrames).Any(next => next != null))
+            {
+                frames[frame] = frames[frame - 1];
+            }
+        }
+    }
+
+    // Parked clips have no telemetry at all, so a few frames decide. They are spread over the whole file because
+    // telemetry starts and stops inside a file when the car drives off or parks.
+    private static async Task<bool> HasTelemetryAsync(
+        SafeFileHandle handle, Mp4SampleTable table, CancellationToken cancellationToken)
+    {
+        foreach (var batch in ProbeFrames(table).Chunk(ProbeBatchSize))
+        {
+            var found = await Task.WhenAll(batch.Select(async frame =>
+            {
+                var head = new byte[Math.Min(FrameHeadSize, table.Sizes[frame])];
+                var read = await RandomAccess.ReadAsync(handle, head, table.Offsets[frame], cancellationToken).ConfigureAwait(false);
+                return FindTelemetry(head.AsSpan(0, read)) != null;
+            })).ConfigureAwait(false);
+            if (found.Contains(true))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // By time, not by frame number: the frame rate varies inside a file.
+    private static IEnumerable<int> ProbeFrames(Mp4SampleTable table)
+    {
+        long time = 0, nextProbe = 0;
+        for (var frame = 0; frame < table.Durations.Length; frame++)
+        {
+            if (time >= nextProbe || frame == table.Durations.Length - 1)
+            {
+                yield return frame;
+                nextProbe = time + ProbeIntervalSeconds * (long)table.Timescale;
+            }
+
+            time += table.Durations[frame];
+        }
+    }
+
+    private static List<SeiMetadata> ScanFrames(SafeFileHandle handle, Mp4SampleTable table, CancellationToken cancellationToken)
+    {
+        using var stream = new FileStream(handle, FileAccess.Read, ScanBufferSize);
+        var buffer = new byte[FrameHeadSize];
+        var frames = new List<SeiMetadata>(table.Offsets.Length);
+        for (var frame = 0; frame < table.Offsets.Length; frame++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var head = buffer.AsSpan(0, (int)Math.Min(FrameHeadSize, table.Sizes[frame]));
+            stream.Position = table.Offsets[frame];
+            stream.ReadExactly(head);
+            frames.Add(FindTelemetry(head));
+        }
+
+        return frames;
+    }
+
+    // When the recorder drops a frame, its telemetry is written ahead of the next frame's own: the last one counts.
+    private static SeiMetadata FindTelemetry(Span<byte> frame)
+    {
+        SeiMetadata telemetry = null;
+        while (frame.Length >= 6)
+        {
+            var nalSize = BinaryPrimitives.ReadUInt32BigEndian(frame);
+            var nalType = frame[4] & 0x1F;
+
+            // Slices (1-5) end the search: SEI only comes before them.
+            if (nalType is >= 1 and <= 5 || nalSize > frame.Length - 4)
+            {
+                break;
+            }
+
+            // NAL type 6 = SEI, payload type 5 = user data unregistered
+            if (nalType == 6 && frame[5] == 5)
+            {
+                telemetry = DecodeSei(frame.Slice(4, (int)nalSize)) ?? telemetry;
+            }
+
+            frame = frame[(4 + (int)nalSize)..];
+        }
+
+        return telemetry;
+    }
+
+    private static SeiMetadata DecodeSei(Span<byte> nalData)
     {
         if (nalData.Length < 4)
         {
@@ -111,9 +173,7 @@ public class SeiParserService : ISeiParserService
             // Remove H.264 emulation prevention bytes and parse protobuf
             var payloadStart = i + 1;
             var payloadEnd = nalData.Length - 1; // Remove trailing 0x80 stop bit
-            var payload = StripEmulationBytes(nalData, payloadStart, payloadEnd - payloadStart);
-
-            return SeiMetadata.Parser.ParseFrom(payload);
+            return SeiMetadata.Parser.ParseFrom(StripEmulationBytes(nalData[payloadStart..payloadEnd]));
         }
         catch (Exception ex)
         {
@@ -122,15 +182,13 @@ public class SeiParserService : ISeiParserService
         }
     }
 
-    private byte[] StripEmulationBytes(byte[] data, int start, int length)
+    // In place: the result is never longer than the input.
+    private static ReadOnlySpan<byte> StripEmulationBytes(Span<byte> data)
     {
-        var result = new List<byte>();
-        int zeros = 0;
+        int length = 0, zeros = 0;
 
-        for (int i = start; i < start + length && i < data.Length; i++)
+        foreach (var b in data)
         {
-            byte b = data[i];
-
             // H.264 emulation prevention: skip 0x03 after two 0x00 bytes
             if (zeros >= 2 && b == 0x03)
             {
@@ -138,71 +196,10 @@ public class SeiParserService : ISeiParserService
                 continue;
             }
 
-            result.Add(b);
+            data[length++] = b;
             zeros = b == 0 ? zeros + 1 : 0;
         }
 
-        return result.ToArray();
+        return data[..length];
     }
-
-    private long FindMdatBox(BinaryReader reader)
-    {
-        reader.BaseStream.Seek(0, SeekOrigin.Begin);
-
-        while (reader.BaseStream.Position + 8 <= reader.BaseStream.Length)
-        {
-            var boxSize = ReadUInt32BigEndian(reader);
-            var boxType = new string(reader.ReadChars(4));
-
-            if (boxType == "mdat")
-            {
-                return reader.BaseStream.Position - 8;
-            }
-
-            if (boxSize == 0)
-            {
-                // Box extends to end of file
-                boxSize = (uint)(reader.BaseStream.Length - (reader.BaseStream.Position - 8));
-            }
-            else if (boxSize == 1)
-            {
-                // 64-bit size (not handling this case for simplicity)
-                Log.Warning("64-bit box sizes not supported");
-                return -1;
-            }
-
-            reader.BaseStream.Seek(reader.BaseStream.Position - 8 + boxSize, SeekOrigin.Begin);
-        }
-
-        return -1;
-    }
-
-    private uint ReadUInt32BigEndian(BinaryReader reader)
-    {
-        var bytes = reader.ReadBytes(4);
-        if (BitConverter.IsLittleEndian)
-        {
-            Array.Reverse(bytes);
-        }
-        return BitConverter.ToUInt32(bytes, 0);
-    }
-
-    public SeiMetadata GetSeiForTime(List<SeiMetadata> messages, double timeSeconds, double frameRate = 30.0)
-    {
-        if (messages == null || messages.Count == 0)
-        {
-            return null;
-        }
-
-        var frameIndex = (int)(timeSeconds * frameRate);
-
-        if (frameIndex >= 0 && frameIndex < messages.Count)
-        {
-            return messages[frameIndex];
-        }
-
-        // Return last message if beyond end
-        return messages[messages.Count - 1];
-    }
-
 }

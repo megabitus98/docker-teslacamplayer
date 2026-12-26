@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using Serilog;
 using TeslaCamPlayer.BlazorHosted.Server.Helpers;
 using TeslaCamPlayer.BlazorHosted.Server.Providers.Interfaces;
@@ -10,7 +11,7 @@ namespace TeslaCamPlayer.BlazorHosted.Server.Services.Decryption;
 /// so the rest of the app (ffprobe, serving, export) works on ordinary MP4s. Fetches FEKs in one
 /// batch per event and decrypts locally.
 /// </summary>
-public sealed class ClipDecryptionService : IClipDecryptionService
+public sealed partial class ClipDecryptionService : IClipDecryptionService
 {
     private readonly ISettingsProvider _settingsProvider;
     private readonly ITeslaKeyService _keyService;
@@ -20,6 +21,27 @@ public sealed class ClipDecryptionService : IClipDecryptionService
     {
         _settingsProvider = settingsProvider;
         _keyService = keyService;
+    }
+
+    // The names of the files in the cache, finished or not. The clean-up deletes nothing else, so only clips
+    // with the names the car gives them are decrypted.
+    [GeneratedRegex(@"^20\d{2}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\w+\.mp4(\.tmp-[0-9a-f]{32})?$")]
+    internal static partial Regex CachedFileName();
+
+    /// <summary>
+    /// Tells a decrypted copy in the cache folder from a recording with the same name: the cache may lie among the
+    /// clips, or in a folder with a backup of them. A copy belongs to an encrypted clip and is not encrypted itself.
+    /// </summary>
+    internal static bool IsDecryptedCopy(string path, string cacheRoot, string clipsRoot)
+    {
+        if (!path.EndsWith(".mp4"))
+            return true; // unfinished, with a name that only this app uses
+
+        var original = Path.Combine(clipsRoot, Path.GetRelativePath(cacheRoot, path));
+        var isOfEncryptedClip = File.Exists(original)
+            ? EcryptfsDecryptor.IsEncryptedFile(original)
+            : original.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Contains("EncryptedClips"); // deleted since
+        return isOfEncryptedClip && !EcryptfsDecryptor.IsEncryptedFile(path);
     }
 
     private string CacheRoot => Path.GetFullPath(_settingsProvider.Settings.DecryptedCachePath);
@@ -36,6 +58,30 @@ public sealed class ClipDecryptionService : IClipDecryptionService
         return Path.GetFullPath(Path.Combine(CacheRoot, rel));
     }
 
+    public void RemoveCachedEvent(string eventDir)
+    {
+        var cachedEvent = GetCachePathFor(eventDir);
+        if (!IsCachePath(cachedEvent) || PathSafety.AreEqual(cachedEvent, eventDir) || !Directory.Exists(cachedEvent))
+            return;
+
+        try
+        {
+            // Only the copies: the cache may be a folder with a backup of the clips.
+            foreach (var file in Directory.GetFiles(cachedEvent))
+            {
+                if (CachedFileName().IsMatch(Path.GetFileName(file)) && !EcryptfsDecryptor.IsEncryptedFile(file))
+                    File.Delete(file);
+            }
+
+            if (!Directory.EnumerateFileSystemEntries(cachedEvent).Any())
+                Directory.Delete(cachedEvent);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warning(ex, "Failed to delete the decrypted copies in {Path}", cachedEvent);
+        }
+    }
+
     public async Task<DecryptEventResult> EnsureEventDecryptedAsync(string eventDir, CancellationToken cancellationToken = default)
     {
         var decryptedBySource = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -48,7 +94,7 @@ public sealed class ClipDecryptionService : IClipDecryptionService
         var pending = new List<(string Source, EncryptedHeader Header, string Cache)>();
         foreach (var file in Directory.EnumerateFiles(eventDir, "*.mp4"))
         {
-            if (!EcryptfsDecryptor.IsEncryptedFile(file))
+            if (!CachedFileName().IsMatch(Path.GetFileName(file)) || !EcryptfsDecryptor.IsEncryptedFile(file))
                 continue;
 
             EncryptedHeader header;
@@ -59,11 +105,15 @@ public sealed class ClipDecryptionService : IClipDecryptionService
             catch (Exception ex)
             {
                 Log.Warning(ex, "Failed to parse encrypted header for {Path}", file);
+                errors.Add(new FekError(file, $"The file cannot be read: {ex.Message}"));
                 continue;
             }
 
             if (!header.HasCloudKey)
-                continue; // event.json/thumb.png-style console-only files can't be decrypted off-vehicle
+            {
+                errors.Add(new FekError(file, "A clip without an account key can only be read inside the vehicle."));
+                continue;
+            }
 
             var cachePath = GetCachePathFor(file);
             if (IsCachedValid(cachePath, header.PlaintextSize))
@@ -80,7 +130,8 @@ public sealed class ClipDecryptionService : IClipDecryptionService
         if (pending.Count == 0)
         {
             return new DecryptEventResult(
-                decryptedBySource.Count > 0 ? DecryptStatus.Success : DecryptStatus.NothingToDecrypt,
+                errors.Count > 0 ? DecryptStatus.PartialErrors
+                    : decryptedBySource.Count > 0 ? DecryptStatus.Success : DecryptStatus.NothingToDecrypt,
                 decryptedBySource,
                 errors);
         }
@@ -136,6 +187,10 @@ public sealed class ClipDecryptionService : IClipDecryptionService
 
     private static void DecryptToCache(string source, byte[] fek, string cachePath)
     {
+        // The same folder under another name, or a backup of it
+        if (EcryptfsDecryptor.IsEncryptedFile(cachePath))
+            throw new IOException($"The decrypted cache holds a recording with the same name: {cachePath}. Choose another folder in the settings.");
+
         var dir = Path.GetDirectoryName(cachePath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);

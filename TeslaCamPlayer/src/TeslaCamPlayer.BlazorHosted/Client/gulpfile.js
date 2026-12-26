@@ -1,5 +1,4 @@
 const gulp = require("gulp");
-const sourcemaps = require("gulp-sourcemaps");
 
 const sass = require("gulp-sass")(require("sass"));
 const sassGlob = require("gulp-sass-glob");
@@ -28,11 +27,9 @@ const paths = {
 function buildScss() {
     return gulp
         .src(paths.scss.src, { base: paths.scss.base })
-        .pipe(sourcemaps.init())
         .pipe(sassGlob())
         .pipe(sass())
         .pipe(autoprefixer())
-        .pipe(sourcemaps.write())
         .pipe(gulp.dest(paths.css.dest));
 }
 

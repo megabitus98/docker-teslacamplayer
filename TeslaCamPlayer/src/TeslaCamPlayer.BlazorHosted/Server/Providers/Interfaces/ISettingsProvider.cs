@@ -16,4 +16,10 @@ public interface ISettingsProvider
     /// the auth service to persist the rotated refresh token without a full validation pass.
     /// </summary>
     void SetPersistedValue(string key, string? value);
+
+    /// <summary>
+    /// Writes the settings file with its present content and throws when that fails. For values that
+    /// exist only once, before asking for them.
+    /// </summary>
+    void CheckThatItCanBeSaved();
 }

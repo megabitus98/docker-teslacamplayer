@@ -343,6 +343,32 @@ class MinimapDrawTests(unittest.TestCase):
         self.assertIs(destination, result)
         self.assertIsNotNone(destination.getbbox())
 
+    def test_region_holds_everything_drawn_even_a_name_wider_than_its_plate(self):
+        for name in (
+            "Test Street",
+            "Boulevard of the Very Long and Rarely Shortened Street Name",
+            "東京都新宿区西新宿二丁目甲州街道高速四号新宿線 1",
+        ):
+            route = {
+                "points": [point(0, 44.41, 26.16, 0, True)],
+                "fallbackLocation": name,
+            }
+            for width, height in ((640, 360), (1920, 1080), (480, 960)):
+                for with_coordinates in (False, True):
+                    renderer = MinimapRenderer(
+                        width, height, 30, route, [], show_coordinates=with_coordinates,
+                    )
+                    x, y, region_width, region_height = renderer.region()
+                    frame = renderer.render(0, telemetry(44.41, 26.16, 0))
+                    left, top, right, bottom = frame.getbbox()
+
+                    self.assertGreaterEqual(left, x)
+                    self.assertGreaterEqual(top, y)
+                    self.assertLessEqual(right, x + region_width)
+                    self.assertLessEqual(bottom, y + region_height)
+                    self.assertLessEqual(x + region_width, width)
+                    self.assertLessEqual(y + region_height, height)
+
     def test_visible_roads_use_spatial_index_instead_of_full_feature_scan(self):
         center = lonlat_to_world(26.16, 44.41)
         local = road_feature(center[0], center[1], "Local")

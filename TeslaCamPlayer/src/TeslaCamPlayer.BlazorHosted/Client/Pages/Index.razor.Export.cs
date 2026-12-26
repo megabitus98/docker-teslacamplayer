@@ -75,8 +75,14 @@ public partial class Index
     private void ToggleExportPanel() => _showExportPanel = !_showExportPanel;
     private async Task OpenExportDialog()
     {
-        if (!_isExportMode || _activeClip == null || IsExportRunning)
+        if (!_isExportMode || _activeClip == null)
             return;
+
+        if (IsExportRunning)
+        {
+            await ShowExportProgressAsync();
+            return;
+        }
 
         var parameters = new DialogParameters
         {
@@ -141,7 +147,10 @@ public partial class Index
 
         var (cams, cols) = _clipViewer.GetVisibleCamerasAndColumns();
         if (cams == null || cams.Count == 0)
+        {
+            await DialogService.ShowMessageBox("The export was not started", "There is no video of the selected cameras in this range.");
             return;
+        }
 
         var (w, h) = ParseResolution();
         var clipPath = _activeClip.DirectoryPath;
@@ -171,10 +180,27 @@ public partial class Index
             IncludeSeiHud = _exportIncludeSeiHud
         };
 
-        var resp = await HttpClient.PostAsNewtonsoftJsonAsync("Api/StartExport", request);
-        resp.EnsureSuccessStatusCode();
-        var body = await resp.ReadFromNewtonsoftJsonAsync<Dictionary<string, string>>();
-        var jobId = body != null && body.TryGetValue("jobId", out var value) ? value : null;
+        string jobId = null;
+        string error = null;
+        try
+        {
+            using var resp = await HttpClient.PostAsNewtonsoftJsonAsync("Api/StartExport", request);
+            if (resp.IsSuccessStatusCode)
+                jobId = (await resp.ReadFromNewtonsoftJsonAsync<Dictionary<string, string>>())?.GetValueOrDefault("jobId");
+            else
+                error = await resp.ReadErrorAsync();
+        }
+        catch (HttpRequestException)
+        {
+            error = "The server cannot be reached.";
+        }
+
+        if (error != null)
+        {
+            await DialogService.ShowMessageBox("The export was not started", error);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(jobId))
             return;
 
@@ -185,7 +211,7 @@ public partial class Index
 
         _exportJobId = jobId;
         _exportStatus = new ExportStatus { JobId = jobId, State = ExportState.Pending };
-        await StatusHubClient.SubscribeToExportAsync(jobId);
+        _ = StatusHubClient.SubscribeToExportAsync(jobId);
         await InvokeAsync(StateHasChanged);
         await ShowExportProgressAsync();
     }
@@ -229,13 +255,13 @@ public partial class Index
         // Check if user clicked "Open Event" and returned an event path
         if (result != null && !result.Canceled && result.Data is string eventPath && !string.IsNullOrWhiteSpace(eventPath))
         {
-            // Find the clip by DirectoryPath in loaded clips
-            var clip = _loadedClips.Values.FirstOrDefault(c => string.Equals(c.DirectoryPath, eventPath, StringComparison.OrdinalIgnoreCase));
-            if (clip != null)
+            try
             {
-                // Set the active clip and scroll to it
-                await SetActiveClip(clip);
-                await ScrollListToActiveClip();
+                await OpenEventAsync(eventPath);
+            }
+            catch (HttpRequestException)
+            {
+                Snackbar.Add("The server cannot be reached.", Severity.Error);
             }
         }
     }

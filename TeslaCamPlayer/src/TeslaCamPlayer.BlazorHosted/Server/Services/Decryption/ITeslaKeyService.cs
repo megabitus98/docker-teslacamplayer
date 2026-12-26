@@ -13,7 +13,8 @@ public interface ITeslaKeyService
     /// <summary>
     /// Fetches the 16-byte FEK for each cloud-keyed file from dashcam.tesla.com/api/1/decrypt/batch.
     /// Propagates <see cref="TeslaNotConnectedException"/> / <see cref="TeslaRefreshFailedException"/>
-    /// from auth; per-file failures are returned in <see cref="FekBatchResult.Errors"/>, not thrown.
+    /// from auth; per-file failures, and those of the key server, are returned in
+    /// <see cref="FekBatchResult.Errors"/>, not thrown.
     /// </summary>
     Task<FekBatchResult> FetchFeksAsync(IReadOnlyList<FekRequest> requests, CancellationToken cancellationToken = default);
 }

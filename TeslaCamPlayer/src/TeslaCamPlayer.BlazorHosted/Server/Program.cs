@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.ResponseCompression;
 using Serilog;
 using Serilog.Events;
 using TeslaCamPlayer.BlazorHosted.Server.Hubs;
@@ -12,7 +13,8 @@ Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .CreateLogger();
 
-var builder = WebApplication.CreateBuilder(args);
+// The page and appsettings.json are next to the program, also when it is started from another folder (a service, a shortcut).
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, ContentRootPath = AppContext.BaseDirectory });
 
 builder.Services.AddControllersWithViews().AddNewtonsoftJson();
 builder.Services.AddRazorPages();
@@ -23,9 +25,10 @@ builder.Services.AddSingleton<IClipsService, ClipsService>();
 builder.Services.AddSingleton<IExportService, ExportService>();
 builder.Services.AddSingleton<IFfmpegCapabilities, FfmpegCapabilitiesService>();
 builder.Services.AddSingleton<ISeiParserService, SeiParserService>();
-builder.Services.AddTransient<IMp4TimingService, Mp4TimingService>();
 builder.Services.AddMemoryCache(options => options.SizeLimit = 64);
+builder.Services.AddSingleton<MinimapRouteStore>();
 builder.Services.AddSingleton<IMinimapRouteService, MinimapRouteService>();
+builder.Services.AddSingleton<IEventVideoService, EventVideoService>();
 builder.Services.AddHostedService<ExportCleanupService>();
 
 // Encrypted TeslaCam clip decryption (Tesla dashcam account auth + on-demand decrypt).
@@ -49,6 +52,8 @@ builder.Services.AddSingleton<IClipDecryptionService, ClipDecryptionService>();
 builder.Services.AddHostedService<DecryptedCacheCleanupService>();
 
 builder.Services.AddSignalR();
+// Gzip only: at the default (fastest) level Brotli makes this JSON twice as large as gzip does.
+builder.Services.AddResponseCompression(options => options.Providers.Add<GzipCompressionProvider>());
 // HudRendererService picks its python and script paths itself (including a runtime OS check), so it
 // registers the same way everywhere. Only ffprobe differs, and only Windows-vs-not: the Docker and
 // Linux implementations are the same bare "ffprobe" on PATH.
@@ -90,12 +95,22 @@ else
 
 app.UseHttpsRedirection();
 
+// JSON, JS and CSS only (the default MIME types): video, images and range responses pass through
+// untouched, and so do the framework files that are already compressed on disk.
+app.UseResponseCompression();
+
 app.UseBlazorFrameworkFiles();
 
 // .proto is not in the default MIME map; without this the client's fetch of dashcam.proto 404s.
 var staticContentTypeProvider = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
 staticContentTypeProvider.Mappings[".proto"] = "text/plain";
-app.UseStaticFiles(new StaticFileOptions { ContentTypeProvider = staticContentTypeProvider });
+// Without this header browsers use their copies for days without asking, also over an upgrade.
+var staticFiles = new StaticFileOptions
+{
+    ContentTypeProvider = staticContentTypeProvider,
+    OnPrepareResponse = context => context.Context.Response.Headers.CacheControl = "no-cache"
+};
+app.UseStaticFiles(staticFiles);
 
 app.UseRouting();
 
@@ -103,6 +118,22 @@ app.UseRouting();
 app.MapRazorPages();
 app.MapControllers();
 app.MapHub<StatusHub>("/hubs/status");
-app.MapFallbackToFile("index.html");
+app.MapFallbackToFile("index.html", staticFiles);
+
+// Reads the event index once, so that the first visitor does not wait for it. After an upgrade this also
+// adds missing database indexes, which takes a minute for a large library on a busy disk.
+app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
+{
+    try
+    {
+        var clipsService = app.Services.GetRequiredService<IClipsService>();
+        await clipsService.GetClipsPagedAsync(0, 40);
+        await clipsService.CompleteIndexAsync(); // a new installation fills its list by itself, also after an interruption
+    }
+    catch (Exception e)
+    {
+        Log.Warning(e, "Preparing the event list failed; it is read on the first request instead.");
+    }
+}));
 
 app.Run();

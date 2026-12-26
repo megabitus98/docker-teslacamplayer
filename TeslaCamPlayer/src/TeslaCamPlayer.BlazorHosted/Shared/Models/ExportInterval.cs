@@ -46,7 +46,4 @@ public class ExportInterval
 
         return merged;
     }
-
-    public static double TotalSeconds(IEnumerable<ExportInterval> intervals)
-        => (intervals ?? Enumerable.Empty<ExportInterval>()).Sum(i => i.DurationSeconds);
 }

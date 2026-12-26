@@ -21,11 +21,17 @@
     [Parameter]
     public bool IsFullscreen { get; set; }
 
+    /// <summary>The map was created: <see cref="Instance"/> is ready to be fed.</summary>
+    [Parameter]
+    public EventCallback InstanceChanged { get; set; }
+
+    public IJSObjectReference Instance => _instance;
+
     private ElementReference _container;
     private IJSObjectReference _module;
     private IJSObjectReference _instance;
     private string _loadedClipPath = "";
-    private int _loadVersion;
+    private CancellationTokenSource _routeLoad;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -38,7 +44,7 @@
         {
             _module = await JsRuntime.InvokeAsync<IJSObjectReference>(
                 "import",
-                "./js/dashcam/minimap-interop.js?v=0.7.0");
+                "./js/dashcam/minimap-interop.js?v=0.7.2");
 
             JsonElement? theme = null;
             try
@@ -55,6 +61,7 @@
                 _container,
                 theme);
             await _instance.InvokeVoidAsync("setVisible", IsVisible);
+            await InstanceChanged.InvokeAsync();
             await LoadRouteAsync(Clip);
         }
         catch (Exception ex)
@@ -82,7 +89,10 @@
 
     private async Task LoadRouteAsync(Clip clip)
     {
-        var version = ++_loadVersion;
+        // Reading a route can take seconds. Do not let it hold a connection, or the server's disk, for an
+        // event that is not shown any more.
+        _routeLoad?.Cancel();
+        var load = _routeLoad = new CancellationTokenSource();
         _loadedClipPath = clip?.DirectoryPath ?? "";
         if (_instance == null)
         {
@@ -99,8 +109,13 @@
             try
             {
                 route = await HttpClient.GetFromJsonAsync<MinimapRouteResponse>(
-                    $"Api/MinimapRoute?clipDirectoryPath={Uri.EscapeDataString(clip.DirectoryPath)}")
+                    $"Api/MinimapRoute?clipDirectoryPath={Uri.EscapeDataString(clip.DirectoryPath)}",
+                    load.Token)
                     ?? new MinimapRouteResponse();
+            }
+            catch (OperationCanceledException) when (load.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
@@ -112,55 +127,15 @@
             }
         }
 
-        if (version == _loadVersion && _instance != null)
+        if (!load.IsCancellationRequested && _instance != null)
         {
-            await _instance.InvokeVoidAsync("setRoute", route);
-        }
-    }
-
-    public async ValueTask UpdateTelemetryAsync(
-        object telemetry,
-        double eventSeconds,
-        bool discontinuity)
-    {
-        if (_instance == null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _instance.InvokeVoidAsync(
-                "updateTelemetry",
-                telemetry,
-                eventSeconds,
-                discontinuity);
-        }
-        catch
-        {
-            // Playback remains authoritative if the optional map renderer fails.
-        }
-    }
-
-    public async ValueTask ClearTelemetryAsync()
-    {
-        if (_instance == null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _instance.InvokeVoidAsync("clearTelemetry");
-        }
-        catch
-        {
+            await _instance.InvokeVoidAsync("setRoute", route, clip?.DirectoryPath);
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        _loadVersion++;
+        _routeLoad?.Cancel();
         try
         {
             if (_instance != null)

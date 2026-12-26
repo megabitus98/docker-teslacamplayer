@@ -39,6 +39,12 @@ public class Settings
     public string TeslaRefreshToken { get; set; }
 
     /// <summary>
+    /// Not a setting: the stored refresh token that a new one in the environment took the place of. It is
+    /// kept until the new one has worked, because that may be a wrong or an old one.
+    /// </summary>
+    public string ReplacedTeslaRefreshToken { get; set; }
+
+    /// <summary>
     /// Optional pre-obtained Tesla access token (bearer). Used as-is until it expires (~8h) with no
     /// auto-refresh — a quick-start alternative to the refresh token. Secret: masked in the WebUI.
     /// </summary>

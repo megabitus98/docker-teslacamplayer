@@ -1,7 +1,9 @@
 using System.Linq;
 using Microsoft.AspNetCore.SignalR;
 using Serilog;
+using TeslaCamPlayer.BlazorHosted.Server.Services;
 using TeslaCamPlayer.BlazorHosted.Server.Services.Interfaces;
+using TeslaCamPlayer.BlazorHosted.Shared.Models;
 
 namespace TeslaCamPlayer.BlazorHosted.Server.Hubs;
 
@@ -66,11 +68,14 @@ public class StatusHub : Hub
             Context.ConnectionId,
             jobId);
 
-        var status = _exportService.GetStatus(jobId);
-        if (status != null)
+        // A page that comes back after a restart would otherwise wait for its export for ever.
+        var status = _exportService.GetStatus(jobId) ?? new ExportStatus
         {
-            await Clients.Caller.SendAsync("ExportStatusUpdated", status);
-        }
+            JobId = jobId,
+            State = ExportState.Failed,
+            ErrorMessage = ExportService.StoppedWithTheServer
+        };
+        await Clients.Caller.SendAsync("ExportStatusUpdated", status);
     }
 
     public async Task SubscribeToAllExports()

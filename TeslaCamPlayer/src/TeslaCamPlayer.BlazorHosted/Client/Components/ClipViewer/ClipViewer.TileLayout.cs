@@ -35,7 +35,6 @@ public partial class ClipViewer
             Tile tile,
             string label,
             string dataCamera,
-            string videoKey,
             Func<ClipVideoSegment, VideoFile> segmentSelector,
             Func<CameraFilterValues, bool> isEnabledPredicate,
             string gridArea)
@@ -43,7 +42,6 @@ public partial class ClipViewer
             Tile = tile;
             Label = label;
             DataCamera = dataCamera;
-            VideoKey = videoKey;
             _segmentSelector = segmentSelector;
             _isEnabledPredicate = isEnabledPredicate;
             GridArea = gridArea;
@@ -52,8 +50,6 @@ public partial class ClipViewer
         public Tile Tile { get; }
         public string Label { get; }
         public string DataCamera { get; }
-        public string VideoKey { get; }
-        public VideoPlayer Player { get; set; }
         public string GridArea { get; }
         public ElementReference ElementRef { get; set; }
 
@@ -67,26 +63,16 @@ public partial class ClipViewer
     private readonly TileDefinition[] _tiles;
     private readonly Dictionary<Tile, TileDefinition> _tileLookup;
 
-    private static readonly Tile[] TimeSourcePriority =
-    {
-        Tile.Front,
-        Tile.Back,
-        Tile.LeftRepeater,
-        Tile.RightRepeater,
-        Tile.LeftPillar,
-        Tile.RightPillar
-    };
-
     public ClipViewer()
     {
         _tiles = new[]
         {
-            new TileDefinition(Tile.LeftPillar, "Left Pillar", "left-pillar", "L-BPILLAR", segment => segment?.CameraLeftBPillar, filter => filter.ShowLeftPillar, "left-pillar"),
-            new TileDefinition(Tile.Front, "Front", "front", "128D7AB3", segment => segment?.CameraFront, filter => filter.ShowFront, "front"),
-            new TileDefinition(Tile.RightPillar, "Right Pillar", "right-pillar", "R-BPILLAR", segment => segment?.CameraRightBPillar, filter => filter.ShowRightPillar, "right-pillar"),
-            new TileDefinition(Tile.LeftRepeater, "Left Repeater", "left-repeater", "D1916B24", segment => segment?.CameraLeftRepeater, filter => filter.ShowLeftRepeater, "left-repeater"),
-            new TileDefinition(Tile.Back, "Back", "back", "66EC38D4", segment => segment?.CameraBack, filter => filter.ShowBack, "back"),
-            new TileDefinition(Tile.RightRepeater, "Right Repeater", "right-repeater", "87B15DCA", segment => segment?.CameraRightRepeater, filter => filter.ShowRightRepeater, "right-repeater")
+            new TileDefinition(Tile.LeftPillar, "Left Pillar", "left-pillar", segment => segment?.CameraLeftBPillar, filter => filter.ShowLeftPillar, "left-pillar"),
+            new TileDefinition(Tile.Front, "Front", "front", segment => segment?.CameraFront, filter => filter.ShowFront, "front"),
+            new TileDefinition(Tile.RightPillar, "Right Pillar", "right-pillar", segment => segment?.CameraRightBPillar, filter => filter.ShowRightPillar, "right-pillar"),
+            new TileDefinition(Tile.LeftRepeater, "Left Repeater", "left-repeater", segment => segment?.CameraLeftRepeater, filter => filter.ShowLeftRepeater, "left-repeater"),
+            new TileDefinition(Tile.Back, "Back", "back", segment => segment?.CameraBack, filter => filter.ShowBack, "back"),
+            new TileDefinition(Tile.RightRepeater, "Right Repeater", "right-repeater", segment => segment?.CameraRightRepeater, filter => filter.ShowRightRepeater, "right-repeater")
         };
 
         _tileLookup = _tiles.ToDictionary(t => t.Tile);
@@ -99,8 +85,7 @@ public partial class ClipViewer
             return false;
         }
 
-        var hasSrc = !string.IsNullOrWhiteSpace(definition.Player?.Src);
-        return definition.IsEnabled(CameraFilter) && hasSrc;
+        return definition.IsEnabled(CameraFilter) && !string.IsNullOrWhiteSpace(definition.SourceFor(_currentSegment));
     }
 
     private int VisibleTileCount()
