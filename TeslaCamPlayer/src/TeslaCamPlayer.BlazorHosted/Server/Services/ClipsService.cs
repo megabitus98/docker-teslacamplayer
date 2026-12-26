@@ -42,6 +42,12 @@ public partial class ClipsService : IClipsService
     private bool _refreshRequested;
     private bool _refreshRunning;
 
+    // How many passes over the events with an unread event.json are running: one of a refresh, and the one at the start
+    private int _eventReads;
+
+    // Until the start got to them (or its refresh failed), nobody knows whether places are missing
+    private volatile bool _isStarting = true;
+
     private enum RefreshMode { Incremental, Full }
 
     public ClipsService(
@@ -242,6 +248,15 @@ public partial class ClipsService : IClipsService
         return await _clipIndexRepository.GetEventIndexByDateAsync(date, clipTypes, kinds);
     }
 
+    public async Task<EventLocationsResponse> GetEventLocationsAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null)
+    {
+        // Asked before the index: the other way round, the last places could be missing without a word
+        var isReading = _isStarting || Volatile.Read(ref _eventReads) > 0;
+        var locations = await _clipIndexRepository.GetEventLocationsAsync(clipTypes, kinds);
+        locations.IsReading = isReading;
+        return locations;
+    }
+
     private async Task<Clip> BuildClipAsync(EventFolderInfo indexedEvent)
     {
         var videoFiles = await _clipIndexRepository.LoadVideoFilesAsync(indexedEvent);
@@ -361,15 +376,27 @@ public partial class ClipsService : IClipsService
         }
         finally
         {
+            _isStarting = false;
             _library.Invalidate();
             _refreshProgressService.Complete();
         }
     }
 
-    // The filter needs the reason of every event. Reading thousands of small files takes a while on a hard disk, so it is
-    // done once per event. Without that file (still being copied?) the event is asked for again next time.
+    // The filter needs the reason of every event, and the map its place. Reading thousands of small files takes a while on
+    // a hard disk, so it is done once per event. Without that file (still being copied?) the event is asked for again next time.
     private async Task StoreEventReasonsAsync()
-        => await StoreEventReasonsAsync(await _clipIndexRepository.GetDirectoriesWithoutReasonAsync());
+    {
+        Interlocked.Increment(ref _eventReads);
+        try
+        {
+            await StoreEventReasonsAsync(await _clipIndexRepository.GetDirectoriesWithoutReasonAsync());
+        }
+        finally
+        {
+            _isStarting = false;
+            Interlocked.Decrement(ref _eventReads);
+        }
+    }
 
     private async Task StoreEventReasonsAsync(IEnumerable<string> eventDirectories)
     {
@@ -379,7 +406,7 @@ public partial class ClipsService : IClipsService
             var reasons = await Task.WhenAll(directories.Chunk(125).Select(part => ReadFromMediaAsync(() => part
                 .Select(directory => (directory, eventInfo: TryReadEvent(Path.Combine(directory, "event.json"))))
                 .Where(read => read.eventInfo != null)
-                .Select(read => (read.directory, read.eventInfo.Reason ?? ""))
+                .Select(read => (read.directory, read.eventInfo.Reason ?? "", read.eventInfo.GetLocation()))
                 .ToList())));
             await _clipIndexRepository.SaveReasonsAsync(reasons.SelectMany(part => part).ToList());
         }

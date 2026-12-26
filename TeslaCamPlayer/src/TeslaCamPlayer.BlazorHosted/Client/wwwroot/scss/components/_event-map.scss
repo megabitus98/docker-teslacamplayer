@@ -1,0 +1,205 @@
+.event-map-dialog {
+    // The two elements between the dialog and its content keep the focus in the dialog
+    .outline-none {
+        flex: 1;
+        min-height: 0;
+
+        > div {
+            height: 100%;
+        }
+    }
+
+    .mud-dialog-content {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        padding: 0;
+    }
+
+    &__header {
+        display: flex;
+        align-items: center;
+        padding: 6px 12px 6px 20px;
+        color: var(--mud-palette-appbar-text);
+        background-color: var(--mud-palette-appbar-background);
+
+        [aria-expanded="true"] {
+            background-color: rgba(255, 255, 255, 0.15);
+        }
+    }
+}
+
+.event-map {
+    --event-map-sentry: #e5743f;
+    --event-map-dashcam: #1fa5c4;
+    --event-map-chrome: rgba(30, 30, 38, 0.88);
+    --event-map-edge: 1px solid rgba(255, 255, 255, 0.12);
+
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    background: rgb(12, 12, 12);
+    color: rgba(255, 255, 255, 0.85);
+
+    &__map {
+        width: 100%;
+        height: 100%;
+    }
+
+    &__panel {
+        position: absolute;
+        inset: 0 auto 0 0;
+        display: flex;
+        flex-direction: column;
+        width: var(--mud-drawer-width-left);
+        color: var(--mud-palette-drawer-text);
+        background-color: var(--mud-palette-drawer-background);
+        box-shadow: 4px 0 16px rgba(0, 0, 0, 0.35);
+        outline: none;
+        animation: event-map-panel-from-left 0.2s ease-out;
+    }
+
+    .events-list {
+        flex: 1;
+        min-height: 0;
+
+        .event {
+            width: 100%;
+            height: 88px;
+            margin: 0;
+            color: inherit;
+            font: inherit;
+            text-align: left;
+            background-color: transparent;
+        }
+    }
+
+    .event:focus-visible,
+    .maplibregl-canvas:focus-visible {
+        outline: 2px solid var(--mud-palette-primary);
+        outline-offset: -2px;
+    }
+
+    &__filter {
+        position: absolute;
+        top: 10px;
+        right: 50px; // beside the zoom buttons
+        max-height: calc(100% - 20px);
+        overflow-y: auto;
+
+        .event-filter-arrow {
+            display: none;
+        }
+    }
+
+    &__notes {
+        position: absolute;
+        top: 10px;
+        right: 50px;
+        left: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: start;
+        gap: 8px;
+        pointer-events: none;
+
+        > :not(:empty) {
+            padding: 5px 12px;
+            font-size: 13px;
+            border: var(--event-map-edge);
+            border-radius: 8px;
+            background: var(--event-map-chrome);
+        }
+    }
+
+    &__panel ~ &__notes {
+        left: calc(var(--mud-drawer-width-left) + 10px);
+    }
+
+    &__dot {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+
+        &--sentry {
+            background: var(--event-map-sentry);
+        }
+
+        &--dashcam {
+            background: var(--event-map-dashcam);
+        }
+    }
+
+    &__progress {
+        position: absolute;
+        top: 0;
+    }
+
+    .maplibregl-ctrl-group {
+        border: var(--event-map-edge);
+        background: var(--event-map-chrome);
+
+        button + button {
+            border-top: var(--event-map-edge);
+        }
+
+        .maplibregl-ctrl-icon {
+            filter: invert(1);
+        }
+    }
+
+    .maplibregl-ctrl-attrib {
+        color: rgba(255, 255, 255, 0.7);
+        background-color: var(--event-map-chrome);
+
+        a {
+            color: inherit;
+        }
+    }
+
+    .maplibregl-ctrl-attrib-button {
+        filter: invert(1);
+    }
+}
+
+@keyframes event-map-panel-from-left {
+    from {
+        transform: translateX(-100%);
+    }
+}
+
+@keyframes event-map-panel-from-below {
+    from {
+        transform: translateY(100%);
+    }
+}
+
+/* On a phone the panel is a sheet at the bottom */
+@media (max-width: 599px) {
+    .event-map {
+        &__panel {
+            inset: auto 0 0;
+            width: auto;
+            height: 46%;
+            border-radius: 14px 14px 0 0;
+            box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.35);
+            animation-name: event-map-panel-from-below;
+        }
+
+        &__panel ~ &__notes {
+            left: 10px;
+        }
+
+        &:has(.event-map__panel) .maplibregl-ctrl-bottom-right {
+            bottom: 46%;
+        }
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .event-map__panel {
+        animation: none;
+    }
+}

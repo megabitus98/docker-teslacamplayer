@@ -46,6 +46,19 @@ public class EventExtensionsTests
     public void EventKind_ComesFromTheReason(ClipType type, string reason, EventKind expected)
         => Assert.Equal(expected, EventKinds.Of(type, reason));
 
+    [Theory]
+    [InlineData("10.5", "-20.25", 10.5, -20.25)]
+    [InlineData("0", "-20.25", 0, -20.25)] // on the equator
+    [InlineData("0", "0", 0, 0)]
+    [InlineData(null, null, 0, 0)]
+    [InlineData("10.5", "", 0, 0)]
+    [InlineData("10,5", "20,25", 0, 0)]
+    [InlineData("91", "20", 0, 0)]
+    [InlineData("10", "-181", 0, 0)]
+    [InlineData("NaN", "NaN", 0, 0)]
+    public void GetLocation_IsZeroWithoutAUsablePlace(string latitude, string longitude, double expectedLatitude, double expectedLongitude)
+        => Assert.Equal((expectedLatitude, expectedLongitude), new Event { EstLat = latitude, EstLon = longitude }.GetLocation());
+
     [Fact]
     public void TriggerTileCamera_NullEvent_ReturnsNull()
     {

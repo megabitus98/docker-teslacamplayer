@@ -250,9 +250,12 @@ public partial class Index
         };
 
         var dlg = DialogService.Show<ExportHistoryDialog>("Export History", options);
-        var result = await dlg.Result;
+        await OpenPickedEventAsync(await dlg.Result);
+    }
 
-        // Check if user clicked "Open Event" and returned an event path
+    /// <summary>Opens the event that was picked in a dialog. When none was, the dialog did not return a path.</summary>
+    private async Task OpenPickedEventAsync(DialogResult result)
+    {
         if (result != null && !result.Canceled && result.Data is string eventPath && !string.IsNullOrWhiteSpace(eventPath))
         {
             try

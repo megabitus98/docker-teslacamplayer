@@ -210,6 +210,26 @@ public partial class Index : ComponentBase, IAsyncDisposable
         }
     }
 
+    private async Task OpenMapDialogAsync()
+    {
+        var wasPlaying = _clipViewer.IsPlaying;
+        var filter = _eventFilter.ToQuery();
+        await _clipViewer.SetPlayingAsync(false);
+
+        var parameters = new DialogParameters
+        {
+            [nameof(EventMapDialog.Filter)] = _eventFilter,
+            [nameof(EventMapDialog.DateTimePattern)] = EventDatePattern
+        };
+        var options = new DialogOptions { FullScreen = true, NoHeader = true, CloseOnEscapeKey = true };
+        var result = await DialogService.Show<EventMapDialog>("Map", parameters, options).Result;
+
+        await _clipViewer.SetPlayingAsync(wasPlaying);
+        await OpenPickedEventAsync(result);
+        if (_eventFilter.ToQuery() != filter)
+            await ApplyFilterAsync();
+    }
+
     private async Task DeleteEventAsync(Clip clip)
     {
         string error;
@@ -235,10 +255,12 @@ public partial class Index : ComponentBase, IAsyncDisposable
     private async Task ToggleFilter()
     {
         _showFilter = !_showFilter;
-        if (_showFilter || !_filterChanged)
-            return;
+        if (!_showFilter && _filterChanged)
+            await ApplyFilterAsync();
+    }
 
-        // When filter closes and has changed, refresh data with new filter
+    private async Task ApplyFilterAsync()
+    {
         _filterChanged = false;
         _unlockDeclined = false;
         await ReloadClipsAsync(waitForRunningReload: true);
@@ -265,33 +287,9 @@ public partial class Index : ComponentBase, IAsyncDisposable
     }
 
     private static string[] GetClipIcons(Clip clip)
-    {
-        // Handle null clip
-        if (clip == null)
-            return new[] { Icons.Material.Filled.QuestionMark };
-
-        var baseIcon = clip.Type switch
-        {
-            ClipType.Recent => Icons.Material.Filled.History,
-            ClipType.Saved => Icons.Material.Filled.CameraAlt,
-            ClipType.Sentry => Icons.Material.Filled.RadioButtonChecked,
-            _ => Icons.Material.Filled.QuestionMark
-        };
-
-        if (clip.Type == ClipType.Recent || clip.Type == ClipType.Unknown || clip.Event == null)
-            return new[] { baseIcon };
-
-        var secondIcon = EventKinds.Of(clip.Type, clip.Event.Reason) switch
-        {
-            EventKind.SentryObjectDetection => Icons.Material.Filled.Animation,
-            EventKind.SentryAcceleration => Icons.Material.Filled.OpenWith,
-            EventKind.DashcamHonk => Icons.Material.Filled.Campaign,
-            EventKind.DashcamSaved => Icons.Material.Filled.Archive,
-            _ => null
-        };
-
-        return secondIcon == null ? new[] { baseIcon } : new[] { baseIcon, secondIcon };
-    }
+        => clip?.Type is null or ClipType.Unknown
+            ? new[] { Icons.Material.Filled.QuestionMark }
+            : EventIcons.Of(EventKinds.Of(clip.Type, clip.Event?.Reason));
 
     /// <summary>Opens the event, unless another one is opened before this one is ready.</summary>
     private async Task SetActiveClip(Clip clip)

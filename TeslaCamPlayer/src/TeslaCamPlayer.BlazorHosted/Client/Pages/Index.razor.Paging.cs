@@ -14,7 +14,9 @@ namespace TeslaCamPlayer.BlazorHosted.Client.Pages;
 public partial class Index
 {
     // 72px thumbnail + 5px padding x2 + 3px transparent border x2 (the hover-highlight gap)
-    private const int EventItemHeight = 88;
+    internal const int EventItemHeight = 88;
+
+    private string EventDatePattern => $"{TimeFormats.DatePattern(_dateFormat)} {TimeFormats.ShortTimePattern(_timeFormat)}";
 
     private int _totalClipCount;
     private bool _listWasEmpty; // for any of the requests since the last reload
@@ -85,7 +87,7 @@ public partial class Index
         if (!_eventFilter.SelectedKinds().Any())
             return new ClipPagedResponse(); // nothing is ticked, and a request without kinds means all of them
 
-        var url = $"Api/GetClipsPaged?skip={skip}&take={take}{FilterQuery()}";
+        var url = $"Api/GetClipsPaged?skip={skip}&take={take}{_eventFilter.ToQuery()}";
         if (fromDate.HasValue)
         {
             url += $"&fromDate={fromDate:O}";
@@ -125,13 +127,6 @@ public partial class Index
         return _loadedClips.GetValueOrDefault(index);
     }
 
-    /// <summary>"&amp;kinds=..." for each ticked box, or nothing when all of them are ticked.</summary>
-    private string FilterQuery()
-    {
-        var kinds = _eventFilter.SelectedKinds().ToArray();
-        return kinds.Length == Enum.GetValues<EventKind>().Length ? "" : string.Concat(kinds.Select(kind => $"&kinds={kind}"));
-    }
-
     private async Task InitializeClipsAsync()
     {
         // Shows the list, which loads itself, and the calendar. The dates only say which days to disable.
@@ -149,7 +144,7 @@ public partial class Index
         try
         {
             var dates = _eventFilter.SelectedKinds().Any()
-                ? await HttpClient.GetFromNewtonsoftJsonAsync<DateTime[]>("Api/GetAvailableDates?" + FilterQuery().TrimStart('&'))
+                ? await HttpClient.GetFromNewtonsoftJsonAsync<DateTime[]>("Api/GetAvailableDates?" + _eventFilter.ToQuery().TrimStart('&'))
                 : null;
             _eventDates = dates?.ToHashSet() ?? new HashSet<DateTime>();
         }
@@ -183,7 +178,7 @@ public partial class Index
         try
         {
             // The row of the newest event that is not after this day
-            var index = await HttpClient.GetFromNewtonsoftJsonAsync<int>($"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}{FilterQuery()}");
+            var index = await HttpClient.GetFromNewtonsoftJsonAsync<int>($"Api/GetClipIndexByDate?date={pickedDate.Value:yyyy-MM-dd}{_eventFilter.ToQuery()}");
             if (await GetRowAsync(index) is { } clip && CalendarDay(clip) == pickedDate)
                 await OpenAndShowAsync(clip);
         }

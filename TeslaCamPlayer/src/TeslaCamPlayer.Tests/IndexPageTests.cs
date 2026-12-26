@@ -16,7 +16,9 @@ using Microsoft.Extensions.DependencyInjection;
 using MudBlazor;
 using MudBlazor.Services;
 using Newtonsoft.Json;
+using TeslaCamPlayer.BlazorHosted.Client.Components;
 using TeslaCamPlayer.BlazorHosted.Client.Models;
+using TeslaCamPlayer.BlazorHosted.Client.Pages;
 using TeslaCamPlayer.BlazorHosted.Client.Services;
 using TeslaCamPlayer.BlazorHosted.Shared.Models;
 using Xunit;
@@ -33,6 +35,7 @@ public sealed class IndexPageTests : IAsyncLifetime
     private readonly BunitContext _context = new();
     private readonly LibraryServer _server = new();
     private readonly BunitJSModuleInterop _player;
+    private readonly BunitJSModuleInterop _map;
 
     public IndexPageTests()
     {
@@ -45,6 +48,8 @@ public sealed class IndexPageTests : IAsyncLifetime
             .SetResult(new MudBlazor.Interop.BoundingClientRect { Height = 600 });
         _player = _context.JSInterop.SetupModule("./js/dashcam/event-player.js?v=0.7.1").SetupModule("createEventPlayer", _ => true);
         _player.Mode = JSRuntimeMode.Loose;
+        _map = _context.JSInterop.SetupModule("./js/event-map.mjs?v=0.8.0").SetupModule("createEventMap", _ => true);
+        _map.Mode = JSRuntimeMode.Loose;
     }
 
     public Task InitializeAsync() => Task.CompletedTask;
@@ -598,6 +603,97 @@ public sealed class IndexPageTests : IAsyncLifetime
         dialogs.WaitForAssertion(() => Assert.Contains("Export Progress", dialogs.Markup));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheMap_PausesTheVideos_AsLongAsItIsOpen(bool isPlaying)
+    {
+        var (page, dialogs) = await OpenMapAsync(isPlaying);
+        Assert.Equal(["pause"], PlayAndPause());
+
+        dialogs.Find("button[aria-label=Close]").Click();
+
+        await EventuallyAsync(() => Assert.Equal(isPlaying ? ["pause", "play"] : ["pause", "pause"], PlayAndPause()));
+        page.WaitForAssertion(() => Assert.Empty(dialogs.FindAll(".event-map")));
+        Assert.Contains(_map.Invocations, call => call.Identifier == "dispose");
+        Assert.Equal(LibraryServer.PathOf(0), ActivePath(page));
+    }
+
+    // Esc closes a dialog only while the focus is inside, and Tab would go on in the page behind it
+    [Fact]
+    public async Task TheMap_TakesTheFocus()
+    {
+        await OpenMapAsync();
+
+        await EventuallyAsync(() => _context.JSInterop.VerifyFocusAsyncInvoke());
+    }
+
+    [Fact]
+    public async Task AnEventThatIsPickedOnTheMap_IsOpened()
+    {
+        var (page, dialogs) = await OpenMapAsync();
+        await CallMapAsync(dialogs, "ShowStatus", 1000, 7, Array.Empty<string>());
+        dialogs.WaitForAssertion(() => Assert.Contains("1,000 events · 7 without a location", dialogs.Find("header").TextContent));
+
+        await CallMapAsync(dialogs, "ShowEvents", Locations(701, 702), 2);
+        dialogs.WaitForAssertion(() => Assert.Equal(2, dialogs.FindAll("button.event").Count));
+        var row = dialogs.Find("button.event");
+        Assert.Contains(LibraryServer.ClipAt(701).Event.Timestamp.ToString("dd MMM yy h:mm tt"), row.TextContent);
+        Assert.Equal("/Api/Thumbnail/%2Fclips%2Fevent-701%2Fthumb.png", row.QuerySelector("img")!.GetAttribute("src"));
+        row.Click();
+
+        await EventuallyAsync(() => Assert.Equal([LibraryServer.PathOf(0), LibraryServer.PathOf(701)], OpenedPaths()));
+        Assert.Equal(LibraryServer.PathOf(701), ActivePath(page));
+    }
+
+    // Thousands of events can have happened at one place
+    [Fact]
+    public async Task TheMap_SaysThatItListsOnlyTheNewestEventsOfAPlace()
+    {
+        var (_, dialogs) = await OpenMapAsync();
+
+        await CallMapAsync(dialogs, "ShowEvents", Locations(Enumerable.Range(0, 500).ToArray()), 3978);
+
+        dialogs.WaitForAssertion(() => Assert.Contains("3,978 events", dialogs.Find(".event-map__panel").TextContent));
+        Assert.Contains("Newest 500 shown", dialogs.Find(".event-map__panel").TextContent);
+
+        dialogs.Find(".event-map__panel button").Click();
+        dialogs.WaitForAssertion(() => Assert.Empty(dialogs.FindAll(".event-map__panel")));
+    }
+
+    [Fact]
+    public async Task TheFilterOfTheMap_IsTheFilterOfTheList()
+    {
+        var (page, dialogs) = await OpenMapAsync();
+        Assert.Equal("", MapQueries().Single());
+        await CallMapAsync(dialogs, "ShowEvents", Locations(1), 1);
+
+        dialogs.Find("button[aria-label='Filter events']").Click();
+        await TickAsync(dialogs, "Acceleration detection", false); // the odd rows
+        dialogs.WaitForAssertion(() => Assert.Empty(dialogs.FindAll(".event-map__panel"))); // it can list an event that is filtered out
+        Assert.Contains("&kinds=SentryObjectDetection", (string)MapQueries().Last());
+        Assert.DoesNotContain("kinds=SentryAcceleration", (string)MapQueries().Last());
+        dialogs.Find("button[aria-label=Close]").Click();
+
+        await EventuallyAsync(() => Assert.Contains("kinds=SentryObjectDetection", _server.LastPageQuery));
+        Assert.DoesNotContain("kinds=SentryAcceleration", _server.LastPageQuery);
+        await page.InvokeAsync(() => CallAsync(page, "PreviousButtonClicked"));
+        Assert.Equal(LibraryServer.PathOf(2), ActivePath(page));
+    }
+
+    // Without any kind the server answers with all of them
+    [Fact]
+    public async Task WithNothingTicked_TheMapIsEmpty()
+    {
+        var (_, dialogs) = await OpenMapAsync();
+        dialogs.Find("button[aria-label='Filter events']").Click();
+
+        foreach (var kind in new[] { "Dashcam", "Sentry", "Recent" })
+            await TickAsync(dialogs, kind, false);
+
+        Assert.Null(MapQueries().Last());
+    }
+
     [Fact]
     public async Task RowsThatWereScrolledPast_AreNotRequested()
     {
@@ -663,6 +759,41 @@ public sealed class IndexPageTests : IAsyncLifetime
         await Task.Delay(100); // the first event opens, and the calendar follows it
         return page;
     }
+
+    private async Task<(IRenderedComponent<Index> Page, IRenderedComponent<MudDialogProvider> Dialogs)> OpenMapAsync(bool isPlaying = false)
+    {
+        var dialogs = _context.Render<MudDialogProvider>();
+        var page = await RenderAsync();
+        await page.InvokeAsync(() => page.FindComponent<ClipViewer>().Instance.OnPlayerState(1, 0, isPlaying, false));
+        page.Find("button[aria-label='Map of all events']").Click();
+        dialogs.WaitForAssertion(() => Assert.NotEmpty(dialogs.FindAll(".event-map")));
+        await EventuallyAsync(() => Assert.NotEmpty(MapQueries()));
+        return (page, dialogs);
+    }
+
+    // What event-map.mjs calls
+    private static async Task CallMapAsync(IRenderedComponent<MudDialogProvider> dialogs, string method, params object[] arguments)
+    {
+        var map = dialogs.FindComponent<EventMapDialog>().Instance;
+        await dialogs.InvokeAsync(() => map.GetType().GetMethod(method)!.Invoke(map, arguments));
+    }
+
+    private static async Task TickAsync(IRenderedComponent<MudDialogProvider> dialogs, string kind, bool isTicked)
+    {
+        dialogs.WaitForAssertion(() => Assert.NotEmpty(dialogs.FindAll("label.mud-checkbox")));
+        await dialogs.FindAll("label.mud-checkbox").First(label => label.TextContent.Trim() == kind).QuerySelector("input")!.ChangeAsync(isTicked);
+    }
+
+    /// <summary>The filter that the map was created with, and what it was changed to.</summary>
+    private List<object> MapQueries()
+        => _context.JSInterop.Invocations.Where(call => call.Identifier == "createEventMap").Select(call => call.Arguments[2])
+            .Concat(_map.Invocations.Where(call => call.Identifier == "setQuery").Select(call => call.Arguments[0])).ToList();
+
+    private List<string> PlayAndPause()
+        => _player.Invocations.Select(call => call.Identifier).Where(name => name is "play" or "pause").ToList();
+
+    private static EventLocation[] Locations(params int[] rows)
+        => rows.Select(row => new EventLocation { Path = LibraryServer.PathOf(row), Date = LibraryServer.ClipAt(row).Event.Timestamp, Kind = EventKind.SentryAcceleration }).ToArray();
 
     // WaitForAssertion looks again only when something is rendered, and opening an event ends with a call to the player
     private static async Task EventuallyAsync(Action assertion)

@@ -38,6 +38,13 @@ public static class EventExtensions
         _ => null
     };
 
+    /// <summary>The place in event.json, or 0/0 when it names none that a map can show.</summary>
+    public static (double Latitude, double Longitude) GetLocation(this Event evt)
+        => double.TryParse(evt.EstLat, NumberStyles.Float, CultureInfo.InvariantCulture, out var latitude) && latitude is >= -90 and <= 90 &&
+           double.TryParse(evt.EstLon, NumberStyles.Float, CultureInfo.InvariantCulture, out var longitude) && longitude is >= -180 and <= 180
+            ? (latitude, longitude)
+            : (0, 0);
+
     public static string GetLocationDescription(this Event evt)
     {
         if (evt == null) return null;

@@ -27,10 +27,13 @@
             </MudButton>
         }
         <MudButton Variant="Variant.Text" Color="Color.Inherit" Class="ml-2" OnClick="@OpenExportHistoryDialog">History</MudButton>
+        <MudTooltip Text="Map" ShowOnFocus="false">
+            <MudIconButton Icon="@Icons.Material.Filled.Map" Color="Color.Inherit" aria-label="Map of all events" OnClick="@OpenMapDialogAsync" />
+        </MudTooltip>
         <MudTooltip Text="Settings">
             <MudIconButton Icon="@Icons.Material.Filled.Settings" Color="Color.Inherit" OnClick="@OpenSettingsDialog" />
         </MudTooltip>
-        <MudIconButton Icon="@Icons.Custom.Brands.GitHub" Color="Color.Inherit" Href="https://github.com/megabitus98/docker-teslacamplayer" Target="_blank" />
+        <MudIconButton Icon="@Icons.Custom.Brands.GitHub" Color="Color.Inherit" Class="d-none d-sm-inline-flex" Href="https://github.com/megabitus98/docker-teslacamplayer" Target="_blank" />
         <MudBadge Dot="true" Color="Color.Warning" Overlap="false" Visible="@(_updateCheck?.UpdateAvailable == true)">
             @if (_updateCheck?.UpdateAvailable == true)
             {
@@ -135,7 +138,7 @@
                                         }
                                     </div>
                                     <div class="date">
-                                        @((context.Event?.Timestamp ?? context.StartDate).ToString($"{TimeFormats.DatePattern(_dateFormat)} {TimeFormats.ShortTimePattern(_timeFormat)}"))
+                                        @((context.Event?.Timestamp ?? context.StartDate).ToString(EventDatePattern))
                                     </div>
                                     <div class="location">
                                         @context.Event?.GetStreetAndCity()

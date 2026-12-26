@@ -79,7 +79,9 @@ public partial class ClipViewer
         return CallPlayerAsync("setRate", speed);
     }
 
-    private Task SetPlayingAsync(bool play)
+    public bool IsPlaying => _isPlaying;
+
+    public Task SetPlayingAsync(bool play)
     {
         _isPlaying = play;
         return CallPlayerAsync(play ? "play" : "pause");

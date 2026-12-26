@@ -154,6 +154,22 @@ public sealed class LibraryEndpointTests : IDisposable
             Assert.IsType<BadRequestObjectResult>(await _controller.GetClip(path));
     }
 
+    [Fact]
+    public async Task EventLocations_NameTheFolderThatGetClipOpens()
+    {
+        var file = await AddEventAsync(_media, "Model 3+Y/SentryClips", "2026-06-20_14-20-00");
+        await AddEventAsync(_media, "SavedClips", "2026-06-21_14-20-00");
+        await _repository.SaveReasonsAsync([(Path.GetDirectoryName(file), "sentry_aware_object_detection", (10.5, -20.25))]);
+
+        var locations = await _controller.EventLocations();
+
+        Assert.Equal(1, locations.WithoutLocation);
+        var clip = Assert.IsType<OkObjectResult>(await _controller.GetClip(Assert.Single(locations.Items).Path));
+        Assert.Equal(Path.GetDirectoryName(file), ((Clip)clip.Value)!.DirectoryPath);
+        Assert.Empty((await _controller.EventLocations([ClipType.Saved])).Items);
+        Assert.Empty((await _controller.EventLocations(kinds: [EventKind.SentryOther])).Items);
+    }
+
     private string CachedCopyOf(string file) => Path.Combine(_decrypted, Path.GetRelativePath(_media, file));
 
     private async Task<string> AddEventAsync(string root, string clipFolder, string name, bool encrypted = false)

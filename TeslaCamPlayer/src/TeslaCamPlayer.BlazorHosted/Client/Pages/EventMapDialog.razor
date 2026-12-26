@@ -1,0 +1,174 @@
+@using TeslaCamPlayer.BlazorHosted.Client.Helpers
+@using TeslaCamPlayer.BlazorHosted.Client.Models
+@using TeslaCamPlayer.BlazorHosted.Shared.Models
+@inject IJSRuntime JsRuntime
+@implements IAsyncDisposable
+
+<MudDialog DefaultFocus="DefaultFocus.Element" Class="event-map-dialog">
+    <DialogContent>
+        @* Not in TitleContent, which is not drawn again when the numbers arrive *@
+        <header class="event-map-dialog__header">
+            <div>
+                <MudText Typo="Typo.h6">Map</MudText>
+                <MudText Typo="Typo.caption" title="Drives in RecentClips and encrypted events have no stored location.">@Summary</MudText>
+            </div>
+            <MudSpacer />
+            <MudIconButton Icon="@Icons.Material.Filled.ZoomOutMap" Color="Color.Inherit" title="Show all events" aria-label="Show all events" OnClick="@(() => CallMapAsync("showAll"))" />
+            <MudIconButton Icon="@Icons.Material.Filled.FilterAlt" Color="Color.Inherit" title="Filter events" aria-label="Filter events"
+                           aria-expanded="@(_showFilter ? "true" : "false")" OnClick="@(() => _showFilter = !_showFilter)" />
+            <MudIconButton Icon="@Icons.Material.Filled.Close" Color="Color.Inherit" title="Close" aria-label="Close" OnClick="@(() => MudDialog.Cancel())" />
+        </header>
+        <div class="event-map">
+            <div class="event-map__map" @ref="_container"></div>
+
+            @if (_rows != null)
+            {
+                <section class="event-map__panel" aria-label="Events at this place" tabindex="-1">
+                    <div class="d-flex align-center pl-3">
+                        <MudText Typo="Typo.subtitle2">@(_total == 1 ? "1 event" : $"{_total:N0} events")</MudText>
+                        <MudSpacer />
+                        <MudIconButton Icon="@Icons.Material.Filled.Close" title="Close the list" aria-label="Close the list" OnClick="ClosePanelAsync" />
+                    </div>
+                    @if (_total > _rows.Length)
+                    {
+                        <MudText Typo="Typo.caption" Class="px-3 pb-2">Newest @_rows.Length shown. For the rest, zoom in or use the filter.</MudText>
+                    }
+                    <div class="events-list" @key="_rows">
+                        <Virtualize Items="_rows" ItemSize="@Index.EventItemHeight">
+                            <button type="button" class="event" @key="@context.Path" @onclick="@(() => MudDialog.Close(DialogResult.Ok(context.Path)))">
+                                <img class="thumbnail" src="/Api/Thumbnail/@(Uri.EscapeDataString(context.Path + "/thumb.png"))" alt="" width="128" height="72" loading="lazy"
+                                     onerror="this.src='/img/no-thumbnail.png'" />
+                                <span class="details ml-2">
+                                    <span class="icons">
+                                        @foreach (var icon in EventIcons.Of(context.Kind))
+                                        {
+                                            <MudIcon Icon="@icon" Size="Size.Small" Class="mr-1" />
+                                        }
+                                    </span>
+                                    <span class="date">@context.Date.ToString(DateTimePattern)</span>
+                                </span>
+                            </button>
+                        </Virtualize>
+                    </div>
+                </section>
+            }
+
+            <div class="event-map__notes">
+                <div>
+                    <span class="event-map__dot event-map__dot--sentry"></span> Sentry
+                    <span class="event-map__dot event-map__dot--dashcam ml-3"></span> Dashcam
+                </div>
+                <div role="status">@string.Join(" ", _notices)</div>
+            </div>
+            @if (_showFilter)
+            {
+                <MudPaper Class="event-map__filter pa-3" Elevation="8">
+                    <EventFilter Values="Filter" ValuesChanged="FilterChangedAsync" />
+                </MudPaper>
+            }
+
+            @if (_located == null && _notices.Length == 0)
+            {
+                <MudProgressLinear Class="event-map__progress" Color="Color.Primary" Indeterminate="true" />
+            }
+        </div>
+    </DialogContent>
+</MudDialog>
+
+@code {
+    [CascadingParameter] MudDialogInstance MudDialog { get; set; }
+
+    /// <summary>The filter of the event list itself: what is ticked here is ticked there.</summary>
+    [Parameter] public EventFilterValues Filter { get; set; } = new();
+
+    [Parameter] public string DateTimePattern { get; set; }
+
+    private ElementReference _container;
+    private IJSObjectReference _module;
+    private IJSObjectReference _map;
+    private DotNetObjectReference<EventMapDialog> _reference;
+    private bool _isDisposed;
+
+    private int? _located;
+    private int _withoutLocation;
+    private string[] _notices = Array.Empty<string>();
+    private EventLocation[] _rows;
+    private int _total;
+    private bool _showFilter;
+
+    private string Summary => _located == null ? "\u00a0"
+        : $"{_located:N0} events" + (_withoutLocation > 0 ? $" · {_withoutLocation:N0} without a location" : "");
+
+    // Without any kind the server would answer with all of them
+    private string Query => Filter.SelectedKinds().Any() ? Filter.ToQuery() : null;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+            return;
+
+        try
+        {
+            _reference = DotNetObjectReference.Create(this);
+            _module = await JsRuntime.InvokeAsync<IJSObjectReference>("import", "./js/event-map.mjs?v=0.8.0");
+            _map = await _module.InvokeAsync<IJSObjectReference>("createEventMap", _container, _reference, Query);
+            if (_isDisposed)
+                await _map.InvokeVoidAsync("dispose");
+        }
+        catch (JSException ex)
+        {
+            Console.WriteLine($"The map could not be loaded: {ex.Message}");
+            ShowStatus(null, 0, new[] { "The map could not be loaded." });
+        }
+    }
+
+    [JSInvokable]
+    public void ShowStatus(int? located, int withoutLocation, string[] notices)
+    {
+        (_located, _withoutLocation, _notices) = (located, withoutLocation, notices);
+        StateHasChanged();
+    }
+
+    /// <summary>The newest events of the place that was clicked and how many there are, or null for no place.</summary>
+    [JSInvokable]
+    public void ShowEvents(EventLocation[] rows, int total)
+    {
+        (_rows, _total) = (rows, total);
+        StateHasChanged();
+    }
+
+    private async Task ClosePanelAsync()
+    {
+        _rows = null;
+        await CallMapAsync("clearMark");
+    }
+
+    private async Task FilterChangedAsync()
+    {
+        _rows = null; // some of them may be hidden now
+        await CallMapAsync("setQuery", Query);
+    }
+
+    private async Task CallMapAsync(string method, params object[] arguments)
+    {
+        if (_map != null)
+            await _map.InvokeVoidAsync(method, arguments);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _isDisposed = true;
+        try
+        {
+            await CallMapAsync("dispose");
+            if (_module != null)
+                await _module.DisposeAsync();
+        }
+        catch (JSException)
+        {
+            // The page is being closed
+        }
+
+        _reference?.Dispose();
+    }
+}

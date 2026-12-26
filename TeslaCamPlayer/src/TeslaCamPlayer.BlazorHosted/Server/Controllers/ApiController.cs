@@ -102,6 +102,11 @@ public class ApiController : ControllerBase
     public async Task<int> GetClipIndexByDate(DateTime date, [FromQuery] ClipType[]? types = null, [FromQuery] EventKind[]? kinds = null)
         => await _clipsService.GetClipIndexByDateAsync(date, types, kinds);
 
+    /// <summary>Where the events happened, for the map.</summary>
+    [HttpGet]
+    public async Task<EventLocationsResponse> EventLocations([FromQuery] ClipType[]? types = null, [FromQuery] EventKind[]? kinds = null)
+        => await _clipsService.GetEventLocationsAsync(types, kinds);
+
     [HttpGet]
     public RefreshStatus GetRefreshStatus()
         => _refreshProgressService.GetStatus();

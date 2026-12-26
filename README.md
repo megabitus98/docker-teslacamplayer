@@ -47,6 +47,7 @@ This project leverages a modern technology stack to provide an efficient and sca
 ### Key Features
 - Real-time video playback with timeline navigation
 - Camera and event filtering capabilities
+- Map of all events: a heat map to zoom into; click a place to list and open its events
 - Export functionality with retention policies
 - Responsive design for various screen sizes
 - No login: see [Who can open it](#who-can-open-it)
@@ -102,9 +103,9 @@ Creates `dist/TeslaCamPlayer-Linux-x64.tar.gz` containing:
 
 ### Map data attribution
 
-The minimap uses [OpenFreeMap](https://openfreemap.org/) tiles in the
-[OpenMapTiles](https://openmaptiles.org/) schema. Map data is © OpenStreetMap
-contributors; see the [OpenStreetMap copyright and license page](https://www.openstreetmap.org/copyright).
+The minimap and the map of all events use [OpenFreeMap](https://openfreemap.org/) tiles in the [OpenMapTiles](https://openmaptiles.org/) schema. Map data is © OpenStreetMap contributors; see the [OpenStreetMap copyright and license page](https://www.openstreetmap.org/copyright).
+
+Both maps ask openfreemap.org for the tiles of the area you look at, so it can tell roughly where that is. The events themselves are not sent.
 
 ### Docker Build (Existing)
 

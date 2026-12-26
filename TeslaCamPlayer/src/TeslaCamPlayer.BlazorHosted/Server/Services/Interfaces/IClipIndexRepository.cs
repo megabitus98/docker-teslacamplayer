@@ -35,9 +35,13 @@ public interface IClipIndexRepository
 
     Task<int> GetEventIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null, EventKind[]? kinds = null);
 
-    /// <summary>Folders of the events whose reason (see event.json) is not stored yet.</summary>
+    Task<EventLocationsResponse> GetEventLocationsAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null);
+
+    /// <summary>Folders of the events whose reason and place (see event.json) are not stored yet.</summary>
     Task<IReadOnlyList<string>> GetDirectoriesWithoutReasonAsync();
-    Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason)> reasons);
+
+    /// <summary>Stores the reasons with the places, 0/0 for an event without one.</summary>
+    Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason, (double Latitude, double Longitude) Location)> reasons);
 
     /// <summary>False until a full pass has finished, and during a refresh: after a restart its rest is missing.</summary>
     Task<bool> IsCompleteAsync();

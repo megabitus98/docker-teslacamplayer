@@ -28,5 +28,12 @@ namespace TeslaCamPlayer.BlazorHosted.Client.Models
             if (SentryOther) yield return EventKind.SentryOther;
             if (Recent) yield return EventKind.Recent;
         }
+
+        /// <summary>"&amp;kinds=..." for each ticked box, or nothing when all of them are ticked.</summary>
+        public string ToQuery()
+        {
+            var kinds = SelectedKinds().ToArray();
+            return kinds.Length == Enum.GetValues<EventKind>().Length ? "" : string.Concat(kinds.Select(kind => $"&kinds={kind}"));
+        }
     }
 }

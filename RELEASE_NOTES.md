@@ -7,6 +7,16 @@ default template plus the auto-generated commit list.
 
 ---
 
+## Unreleased
+
+### Map of all events
+
+- **Where everything happened** — the new map button in the top bar shows all events on one map: a heat map from far away, then groups with their number of events, then a dot for each event. Click a place to list its events, and click an event there to open it.
+- The event filter can be changed in the map too. It is the same one as in the event list.
+- Drives in RecentClips, encrypted events and events without GPS are not on the map. Its title bar says how many events have no location.
+- The background comes from `tiles.openfreemap.org`, as in the minimap: your browser asks it for the tiles of the area you look at. Without internet the events are shown on a dark background.
+- The first start after the update reads the location of every event once, in the background. For a large library on hard disks this can take a few minutes; until then the map shows what is there so far. You can go back to v0.7.0 with the same database.
+
 ## v0.7.0
 
 Playback is rebuilt so that all cameras run on one clock. Opening events, browsing the library and exporting are much faster, above all on a NAS with hard disks. A check of the whole project also fixed about a hundred bugs, most of them old.

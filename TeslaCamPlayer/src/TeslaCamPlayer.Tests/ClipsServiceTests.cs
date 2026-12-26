@@ -569,6 +569,70 @@ public sealed class ClipsServiceTests : IDisposable
         Assert.Empty(await _repository.GetDirectoriesWithoutReasonAsync());
     }
 
+    [Fact]
+    public async Task TheMap_ShowsEveryEventThatNamesAPlace_AndCountsTheOthers()
+    {
+        string Create(string folder, string name, string eventJson, params string[] videos)
+        {
+            var directory = CreateEventFiles(folder, name, videos);
+            File.WriteAllText(Path.Combine(directory, "event.json"), eventJson);
+            return directory;
+        }
+
+        var honk = Create("SavedClips", EventName, """{"reason":"user_interaction_honk","est_lat":"10.5","est_lon":"-20.25"}""", "2026-06-20_14-18-00-front.mp4", "2026-06-20_14-19-00-front.mp4");
+        var sentry = Create("SentryClips", "2026-06-21_10-00-00", """{"reason":"sentry_aware_object_detection","est_lat":"-1","est_lon":"2"}""", "2026-06-21_09-59-00-front.mp4");
+        Create("SentryClips", "2026-06-22_10-00-00", """{"reason":"sentry_aware_object_detection","est_lat":"0","est_lon":"0"}""", "2026-06-22_09-59-00-front.mp4");
+        CreateEventFiles("SavedClips", "2026-06-23_10-00-00", "2026-06-23_09-59-00-front.mp4"); // no event.json
+        CreateEventFiles("", "RecentClips", "2026-06-24_08-00-00-front.mp4");
+        await RefreshAsync();
+
+        var all = await _service.GetEventLocationsAsync();
+
+        Assert.Equal(
+            [(sentry, -1, 2, new DateTime(2026, 6, 21, 9, 59, 0), EventKind.SentryObjectDetection), (honk, 10.5, -20.25, new DateTime(2026, 6, 20, 14, 19, 0), EventKind.DashcamHonk)],
+            all.Items.Select(item => (item.Path, item.Latitude, item.Longitude, item.Date, item.Kind)));
+        Assert.Equal((3, false), (all.WithoutLocation, all.IsReading));
+
+        var saved = await _service.GetEventLocationsAsync([ClipType.Saved]);
+        Assert.Equal((honk, 1), (Assert.Single(saved.Items).Path, saved.WithoutLocation));
+        var detections = await _service.GetEventLocationsAsync(kinds: [EventKind.SentryObjectDetection]);
+        Assert.Equal((sentry, 1), (Assert.Single(detections.Items).Path, detections.WithoutLocation));
+    }
+
+    [Fact]
+    public async Task WhileThePlacesAreRead_TheMapIsToldSo()
+    {
+        var directory = CreateEventFiles("SavedClips", EventName, "2026-06-20_14-19-00-front.mp4");
+        await RefreshAsync();
+        File.WriteAllText(Path.Combine(directory, "event.json"), """{"est_lat":"10.5","est_lon":"-20.25"}""");
+        var gate = new TaskCompletionSource();
+        _repository.SaveReasonsGate = gate.Task;
+
+        var start = _service.CompleteIndexAsync();
+        await WaitUntilAsync(() => _service.GetEventLocationsAsync().Result is { IsReading: true, WithoutLocation: 1 });
+        gate.SetResult();
+        await start;
+
+        Assert.True(await _service.GetEventLocationsAsync() is { IsReading: false, WithoutLocation: 0, Items.Length: 1 });
+    }
+
+    // The map can be opened before the start gets to the places. It would show none of them, and not ask again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the start does a refresh first
+    public async Task UntilTheStartIsThrough_TheMapIsToldThatPlacesAreRead(bool isComplete)
+    {
+        CreateEventFiles("SavedClips", EventName, "2026-06-20_14-19-00-front.mp4");
+        await RefreshAsync();
+        await _repository.SetCompleteAsync(isComplete);
+
+        var restarted = new ClipsService(new FakeSettingsProvider(_settings), _probe, _progress, _repository, new NoDecryption(), _routes);
+        Assert.True(await restarted.GetEventLocationsAsync() is { IsReading: true, WithoutLocation: 1 });
+        await restarted.CompleteIndexAsync();
+
+        await WaitUntilAsync(() => !restarted.GetEventLocationsAsync().Result.IsReading);
+    }
+
     // After a power loss, for example. The index is only a copy of what is on the disk.
     [Theory]
     [InlineData(0)] // "file is not a database"
@@ -849,6 +913,7 @@ public sealed class ClipsServiceTests : IDisposable
         public List<string> UpsertPhases { get; } = new();
         public Func<string> CurrentPhase { get; init; } = () => null;
         public int FailAfterUpserts { get; set; } = int.MaxValue;
+        public Task SaveReasonsGate { get; set; } = Task.CompletedTask;
 
         public async Task<IReadOnlyList<VideoFile>> LoadVideoFilesAsync()
         {
@@ -873,7 +938,12 @@ public sealed class ClipsServiceTests : IDisposable
             => _inner.GetDistinctEventFoldersPagedAsync(skip, take, clipTypes, fromDate, toDate, kinds);
         public Task<EventFolderInfo> FindEventAsync(string eventPath) => _inner.FindEventAsync(eventPath);
         public Task<IReadOnlyList<string>> GetDirectoriesWithoutReasonAsync() => _inner.GetDirectoriesWithoutReasonAsync();
-        public Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason)> reasons) => _inner.SaveReasonsAsync(reasons);
+        public Task<EventLocationsResponse> GetEventLocationsAsync(ClipType[] clipTypes = null, EventKind[] kinds = null) => _inner.GetEventLocationsAsync(clipTypes, kinds);
+        public async Task SaveReasonsAsync(IReadOnlyCollection<(string DirectoryPath, string Reason, (double Latitude, double Longitude) Location)> reasons)
+        {
+            await SaveReasonsGate;
+            await _inner.SaveReasonsAsync(reasons);
+        }
         public Task<bool> IsCompleteAsync() => _inner.IsCompleteAsync();
         public Task SetCompleteAsync(bool complete) => _inner.SetCompleteAsync(complete);
         public Task<IReadOnlyList<VideoFile>> LoadVideoFilesAsync(EventFolderInfo indexedEvent) => _inner.LoadVideoFilesAsync(indexedEvent);

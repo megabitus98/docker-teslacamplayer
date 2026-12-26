@@ -138,7 +138,7 @@ public sealed class SqliteClipIndexRepositoryTests : IDisposable
         await _repository.UpsertVideoFilesAsync([first, second, locked, File(null, ClipType.Recent, Day)]);
         Assert.Equal(directories, (await _repository.GetDirectoriesWithoutReasonAsync()).Order());
 
-        await _repository.SaveReasonsAsync([(directories[0], "sentry_aware_object_detection"), (directories[1], "")]);
+        await _repository.SaveReasonsAsync([(directories[0], "sentry_aware_object_detection", (10.5, -20.25)), (directories[1], "", (0, 0))]);
 
         Assert.Empty(await _repository.GetDirectoriesWithoutReasonAsync());
         Assert.Equal(directories[0], Assert.Single(await _repository.GetDistinctEventFoldersPagedAsync(0, 10, kinds: [EventKind.SentryObjectDetection])).EventPath);
@@ -148,6 +148,32 @@ public sealed class SqliteClipIndexRepositoryTests : IDisposable
         await _repository.RemoveByFilePathsAsync([second.FilePath]);
         await _repository.UpsertVideoFilesAsync([first, second]);
         Assert.Equal(directories, (await _repository.GetDirectoriesWithoutReasonAsync()).Order());
+    }
+
+    // v0.7.0 stores the reasons only, and it does so again for someone who goes back to it.
+    [Fact]
+    public async Task AfterV070_TheReasonsStay_AndThePlacesAreReadOnce()
+    {
+        var file = File("first", ClipType.Saved, Day);
+        var directory = Path.GetDirectoryName(file.FilePath);
+        await _repository.UpsertVideoFilesAsync([file]);
+        await ExecuteAsync("DROP TABLE event_reasons; CREATE TABLE event_reasons (directory_path TEXT PRIMARY KEY, reason TEXT NOT NULL)");
+
+        for (var upgrade = 0; upgrade < 2; upgrade++)
+        {
+            await ExecuteAsync($"INSERT OR REPLACE INTO event_reasons (directory_path, reason) VALUES ('{directory}', 'user_interaction_honk')");
+            var repository = new SqliteClipIndexRepository(new FakeSettingsProvider(_settings));
+
+            Assert.Equal([directory], await repository.GetDirectoriesWithoutReasonAsync());
+            var unread = await repository.GetEventLocationsAsync(kinds: [EventKind.DashcamHonk]);
+            Assert.Equal((0, 1), (unread.Items.Length, unread.WithoutLocation));
+
+            await repository.SaveReasonsAsync([(directory, "user_interaction_honk", (10.5, -20.25))]);
+
+            Assert.Empty(await repository.GetDirectoriesWithoutReasonAsync());
+            var place = Assert.Single((await repository.GetEventLocationsAsync()).Items);
+            Assert.Equal((directory, 10.5, -20.25, EventKind.DashcamHonk), (place.Path, place.Latitude, place.Longitude, place.Kind));
+        }
     }
 
     [Fact]

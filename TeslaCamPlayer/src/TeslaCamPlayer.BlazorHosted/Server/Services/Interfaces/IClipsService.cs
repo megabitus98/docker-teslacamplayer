@@ -23,7 +23,7 @@ public interface IClipsService
 
     /// <summary>
     /// For the start: refreshes when the index is empty or its last full pass was interrupted, and reads the event
-    /// reasons that are missing.
+    /// reasons and places that are missing.
     /// </summary>
     Task CompleteIndexAsync();
 
@@ -43,6 +43,9 @@ public interface IClipsService
     Task<DateTime[]> GetAvailableDatesAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null);
 
     Task<int> GetClipIndexByDateAsync(DateTime date, ClipType[]? clipTypes = null, EventKind[]? kinds = null);
+
+    /// <summary>The places of all events, for the map.</summary>
+    Task<EventLocationsResponse> GetEventLocationsAsync(ClipType[]? clipTypes = null, EventKind[]? kinds = null);
 
     /// <summary>
     /// Decrypts an encrypted event's clips on demand and returns the rebuilt clip with decrypted
