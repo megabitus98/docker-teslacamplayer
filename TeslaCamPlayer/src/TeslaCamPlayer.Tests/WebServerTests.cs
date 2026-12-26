@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.WebSockets;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.SignalR.Client;
 using Xunit;
 
 namespace TeslaCamPlayer.Tests;
@@ -69,6 +71,46 @@ public sealed class WebServerTests : IAsyncLifetime
 
             Assert.Equal((address, HttpStatusCode.OK, "no-cache"), (address, response.StatusCode, response.Headers.CacheControl?.ToString()));
         }
+    }
+
+    [Fact]
+    public async Task AnotherWebsiteInTheSameBrowser_CanNeitherChangeAnythingNorFollowTheExports()
+    {
+        // What a browser sends for a foreign page: it names the page, and it lets it add no header without asking.
+        Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(HttpMethod.Post, "/Api/CancelExport?jobId=x", "http://evil.example"));
+        Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(HttpMethod.Post, "/Api/StartRefresh", "null"));
+        Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(HttpMethod.Post, "/hubs/status/negotiate?negotiateVersion=1", "http://evil.example"));
+        using (var socket = new ClientWebSocket())
+        {
+            socket.Options.SetRequestHeader("Origin", "http://evil.example");
+            await Assert.ThrowsAsync<WebSocketException>(() =>
+                socket.ConnectAsync(new UriBuilder(_client.BaseAddress!) { Scheme = "ws", Path = "/hubs/status" }.Uri, default));
+        }
+
+        using var question = new HttpRequestMessage(HttpMethod.Options, "/Api/CancelExport?jobId=x");
+        question.Headers.Add("Origin", "http://evil.example");
+        question.Headers.Add("Access-Control-Request-Method", "POST");
+        question.Headers.Add("Access-Control-Request-Headers", "x-requested-with");
+        using var answer = await _client.SendAsync(question);
+        Assert.False(answer.Headers.Contains("Access-Control-Allow-Origin"));
+
+        // Our own page, also behind a proxy that changes the address, and a script without a browser
+        Assert.NotEqual(HttpStatusCode.Forbidden, await SendAsync(HttpMethod.Post, "/Api/CancelExport?jobId=x", "https://cam.example", "XMLHttpRequest"));
+        Assert.NotEqual(HttpStatusCode.Forbidden, await SendAsync(HttpMethod.Post, "/Api/CancelExport?jobId=x"));
+        await using var hub = new HubConnectionBuilder().WithUrl(new Uri(_client.BaseAddress!, "/hubs/status")).Build();
+        await hub.StartAsync();
+        Assert.Equal(HubConnectionState.Connected, hub.State);
+    }
+
+    private async Task<HttpStatusCode> SendAsync(HttpMethod method, string address, string origin = null, string requestedWith = null)
+    {
+        using var request = new HttpRequestMessage(method, address);
+        if (origin != null)
+            request.Headers.Add("Origin", origin);
+        if (requestedWith != null)
+            request.Headers.Add("X-Requested-With", requestedWith);
+        using var response = await _client.SendAsync(request);
+        return response.StatusCode;
     }
 
     [Fact]

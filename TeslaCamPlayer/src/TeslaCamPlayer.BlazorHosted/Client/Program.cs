@@ -15,6 +15,7 @@ builder.RootComponents.Add<HeadOutlet>("head::after");
 builder.Services.AddScoped(_ => new HttpClient
 {
     BaseAddress = new Uri(builder.HostEnvironment.BaseAddress),
+    DefaultRequestHeaders = { { "X-Requested-With", "XMLHttpRequest" } }, // the server refuses changes without it, see its Program.cs
     Timeout = TimeSpan.FromMinutes(30) // decrypting a long event is one request
 });
 builder.Services.AddMudServices();

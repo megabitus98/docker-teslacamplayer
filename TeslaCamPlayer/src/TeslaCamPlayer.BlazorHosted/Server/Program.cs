@@ -95,6 +95,28 @@ else
 
 app.UseHttpsRedirection();
 
+// There is no login, and a browser lets every website send requests to a server in the home network. Only our own page
+// can add this header: for another site the browser would ask first, and gets no permission. Comparing the address of the
+// page with ours would be simpler, but a reverse proxy may change it.
+app.Use(async (context, next) =>
+{
+    var request = context.Request;
+    var isRead = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method) || HttpMethods.IsOptions(request.Method);
+    var isRefused = isRead
+        // Every site may open a WebSocket, so the hub needs the id that its /negotiate gives out
+        ? request.Path.StartsWithSegments("/hubs") && !request.Query.ContainsKey("id")
+        : request.Headers.ContainsKey("Origin") && !request.Headers.ContainsKey("X-Requested-With");
+    if (!isRefused)
+    {
+        await next(context);
+        return;
+    }
+
+    Log.Warning("Refused {Method} {Path}: sent by another website, or by a page that is older than this server.", request.Method, request.Path);
+    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+    await context.Response.WriteAsync("Please reload the page.");
+});
+
 // JSON, JS and CSS only (the default MIME types): video, images and range responses pass through
 // untouched, and so do the framework files that are already compressed on disk.
 app.UseResponseCompression();
