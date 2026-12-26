@@ -48,6 +48,7 @@ This project leverages a modern technology stack to provide an efficient and sca
 - Real-time video playback with timeline navigation
 - Camera and event filtering capabilities
 - Map of all events: a heat map to zoom into; click a place to list and open its events
+- Its own layout for phones, upright and sideways
 - Export functionality with retention policies
 - Responsive design for various screen sizes
 - No login: see [Who can open it](#who-can-open-it)
@@ -63,6 +64,8 @@ New clips appear in the list after you press the refresh button.
 There is no login, so use it in your home network only. Everyone who can open the page can watch and export all footage with the places where it was recorded and change the settings. Deleting events is off until you set `ENABLE_DELETE=true` or switch it on in the settings, where everyone else can do that too. Other websites that are open in the same browser cannot delete events, cancel exports or change settings. Do not forward its port to the internet. To use it on the road, connect through a VPN or put it behind a reverse proxy that asks for a login.
 
 A reverse proxy must pass addresses on unchanged, or thumbnails, the HUD and the position on the map are missing: in nginx write `proxy_pass http://your-ip:5000;` without a slash at the end, in Apache use `AllowEncodedSlashes NoDecode` together with `ProxyPass / http://your-ip:5000/ nocanon`.
+
+A reverse proxy with an `https://` address is also worth it for an iPhone: since iOS 27, Safari runs pages with an `http://` address without its JavaScript compiler, so the player needs many seconds to start there.
 
 ### Known limit
 

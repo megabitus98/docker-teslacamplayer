@@ -7,7 +7,11 @@ default template plus the auto-generated commit list.
 
 ---
 
-## Unreleased
+## v1.0.0
+
+The first 1.0: a map of all your events and a player made for the phone, on top of the rebuilt playback, the faster library and the many bug fixes of v0.7.0.
+
+Coming from v0.6.0 or older? Please read [the notes of v0.7.0](https://github.com/megabitus98/docker-teslacamplayer/blob/main/RELEASE_NOTES.md#v070) before you update: for example, deleting events is off by default since then.
 
 ### Map of all events
 
@@ -16,6 +20,17 @@ default template plus the auto-generated commit list.
 - Drives in RecentClips, encrypted events and events without GPS are not on the map. Its title bar says how many events have no location.
 - The background comes from `tiles.openfreemap.org`, as in the minimap: your browser asks it for the tiles of the area you look at. Without internet the events are shown on a dark background.
 - The first start after the update reads the location of every event once, in the background. For a large library on hard disks this can take a few minutes; until then the map shows what is there so far. You can go back to v0.7.0 with the same database.
+
+### On the phone
+
+- **The cameras fill the screen** — held upright, the front camera takes the full width and the others lie in rows below it. Held sideways, the cameras are on the left and the controls on the right. Tap a camera to see it large.
+- **The timeline follows your finger** wherever you touch it. The buttons are large enough for a thumb and lie at the bottom of the screen.
+- **The event list** closes when you pick an event. The calendar opens with its own button, and the filter fits on the screen.
+- **Settings, exports and the export history** fill the screen, with their buttons always in reach. A finished export can be watched right away with "Watch".
+- **Faster start** — the page downloads a quarter less, opens the event first and loads the rest after it. Until then it says that it is loading, instead of staying white.
+- **iPhone and iPad:** the pictures of an event appear by themselves, not only after the first Play. The list, the settings and the history open at once while the videos load; before, they could wait for many seconds.
+- **iPhone with iOS 27:** Safari runs pages with an `http://` address several times slower, on purpose. Behind a reverse proxy with an `https://` address the player starts much faster. The `http://` address keeps working.
+- The layout on a computer is unchanged.
 
 ## v0.7.0
 
