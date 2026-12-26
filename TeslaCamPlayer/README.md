@@ -54,7 +54,7 @@ Run `TeslaCamPlayer.BlazorHosted.Server.exe` and navigate to `http://localhost:5
 
 ## Docker
 
-Image, `docker run`, compose file and all settings are described in the [main README](../README.md#usage). To build the image yourself, use the `Dockerfile` in the root folder of the repository. The one in `src` is not the released image: it listens on port 8080 and cannot export the HUD or the map.
+Image, `docker run`, compose file and all settings are described in the [main README](../README.md#usage). To build the image yourself, use the `Dockerfile` in the root folder of the repository.
 
 # Legal
 
