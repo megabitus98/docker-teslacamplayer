@@ -36,6 +36,13 @@ class WorkflowArchitectureTests(unittest.TestCase):
             with self.subTest(workflow=workflow.name):
                 self.assertNotIn("docker/setup-qemu-action", text)
 
+    def test_a_release_builds_docker_images_only(self):
+        # Packages for each system let a release wait hours for a free Mac at GitHub.
+        text = WORKFLOWS[1].read_text(encoding="utf-8")
+        self.assertNotIn("macos", text)
+        self.assertNotIn("windows", text)
+        self.assertNotIn("dotnet publish", text)
+
     def test_ci_runs_the_workflow_contract(self):
         text = WORKFLOWS[0].read_text(encoding="utf-8")
         self.assertIn(
@@ -66,12 +73,8 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn("eol: lf", attributes.stdout)
 
     def test_run_scripts_work_from_any_folder(self):
-        for name in ("build-linux.sh", ".github/workflows/release.yml"):
-            with self.subTest(name=name):
-                self.assertIn('cd "$(dirname "$0")"\n', self.read(name))
-        for name in ("build-windows.ps1", ".github/workflows/release.yml"):
-            with self.subTest(name=name):
-                self.assertIn('cd /d "%~dp0"\n', self.read(name))
+        self.assertIn('cd "$(dirname "$0")"\n', self.read("build-linux.sh"))
+        self.assertIn('cd /d "%~dp0"\n', self.read("build-windows.ps1"))
 
     def test_a_self_built_app_calls_itself_the_newest_release(self):
         # With a higher version it never reports a new release, with a lower one it reports the one it was built from.

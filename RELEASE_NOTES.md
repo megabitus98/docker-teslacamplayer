@@ -15,6 +15,8 @@ One fix for the minimap. What is new in 1.0, with the map of all events and the 
 
 The route of an event is read again the first time you open it after the update. On hard disks its line can take some seconds to appear, once.
 
+From v1.0.1 on, releases come as Docker images only, without packages for Windows, Linux and macOS. To run the player without Docker, build it yourself: see [Portable Distribution Builds](https://github.com/megabitus98/docker-teslacamplayer#portable-distribution-builds).
+
 ## v1.0.1
 
 One fix, for the first start after the update to 1.0. What is new in 1.0, with the map of all events and the player for the phone, is in [the notes of v1.0.0](https://github.com/megabitus98/docker-teslacamplayer/blob/main/RELEASE_NOTES.md#v100).

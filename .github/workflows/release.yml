@@ -174,183 +174,16 @@ jobs:
           done
 
   # --------------------------------------------------------------------------
-  # Self-contained binary builds for end users that don't want Docker.
-  # All five RIDs build in parallel.
-  # --------------------------------------------------------------------------
-  binaries:
-    name: Binary (${{ matrix.label }})
-    needs: meta
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            rid: linux-x64
-            label: Linux-x64
-            ext: tar.gz
-            define: LINUX
-          - os: ubuntu-latest
-            rid: linux-arm64
-            label: Linux-arm64
-            ext: tar.gz
-            define: LINUX
-          - os: windows-latest
-            rid: win-x64
-            label: Windows-x64
-            ext: zip
-            define: WINDOWS
-          - os: macos-latest
-            rid: osx-x64
-            label: macOS-x64
-            ext: tar.gz
-            define: LINUX   # csproj has no OSX branch; LINUX path uses `ffprobe` in PATH, which works on macOS.
-          - os: macos-latest
-            rid: osx-arm64
-            label: macOS-arm64
-            ext: tar.gz
-            define: LINUX
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client/package-lock.json
-
-      - name: Build client assets
-        working-directory: TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Client
-        run: |
-          npm ci
-          npx gulp default
-
-      - name: Restore .NET workloads
-        # Server transitively references the Blazor WASM Client project, which needs
-        # the wasm-tools workload. setup-dotnet installs only the bare SDK.
-        run: |
-          dotnet workload restore TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Server/TeslaCamPlayer.BlazorHosted.Server.csproj
-
-      - name: Publish server (self-contained)
-        shell: bash
-        env:
-          # Git Bash on Windows otherwise rewrites /p:... arguments into Windows paths.
-          MSYS_NO_PATHCONV: '1'
-          MSYS2_ARG_CONV_EXCL: '*'
-        run: |
-          dotnet publish TeslaCamPlayer/src/TeslaCamPlayer.BlazorHosted/Server/TeslaCamPlayer.BlazorHosted.Server.csproj \
-            -c Release \
-            -r ${{ matrix.rid }} \
-            --self-contained true \
-            /p:EnableCompressionInSingleFile=true \
-            /p:DebugType=none \
-            /p:DefineConstants="TRACE%3B${{ matrix.define }}" \
-            /p:AssemblyVersion=${{ needs.meta.outputs.assembly_version }} \
-            -o dist/${{ matrix.rid }}
-
-      - name: Stage extras (Linux / macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          cp LICENSE "dist/${{ matrix.rid }}/" || true
-          if [ -f DISTRIBUTION-README.md ]; then
-            cp DISTRIBUTION-README.md "dist/${{ matrix.rid }}/README.md"
-          fi
-          cat > "dist/${{ matrix.rid }}/appsettings.json" <<'EOF'
-          {
-            "Logging": {
-              "LogLevel": {
-                "Default": "Information",
-                "Microsoft.AspNetCore": "Warning"
-              }
-            },
-            "AllowedHosts": "*",
-            "ClipsRootPath": "/mnt/teslacam",
-            "IndexingBatchSize": 1000,
-            "IndexingMinBatchSize": 250,
-            "IndexingMaxMemoryUtilization": 0.85,
-            "IndexingMemoryRecoveryDelaySeconds": 5
-          }
-          EOF
-          cat > "dist/${{ matrix.rid }}/run.sh" <<'EOF'
-          #!/usr/bin/env bash
-          cd "$(dirname "$0")"
-          echo "Starting TeslaCam Player on http://localhost:5000"
-          exec ./TeslaCamPlayer.BlazorHosted.Server
-          EOF
-          chmod +x "dist/${{ matrix.rid }}/run.sh"
-          chmod +x "dist/${{ matrix.rid }}/TeslaCamPlayer.BlazorHosted.Server" || true
-
-      - name: Stage extras (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $out = "dist/${{ matrix.rid }}"
-          Copy-Item LICENSE -Destination $out -Force -ErrorAction SilentlyContinue
-          if (Test-Path "DISTRIBUTION-README.md") {
-            Copy-Item "DISTRIBUTION-README.md" -Destination (Join-Path $out "README.txt") -Force
-          }
-          @'
-          {
-            "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
-            "AllowedHosts": "*",
-            "ClipsRootPath": "C:\\TeslaCam",
-            "IndexingBatchSize": 1000,
-            "IndexingMinBatchSize": 250,
-            "IndexingMaxMemoryUtilization": 0.85,
-            "IndexingMemoryRecoveryDelaySeconds": 5
-          }
-          '@ | Out-File -FilePath (Join-Path $out "appsettings.json") -Encoding UTF8 -Force
-          @'
-          @echo off
-          cd /d "%~dp0"
-          echo Starting TeslaCam Player on http://localhost:5000
-          TeslaCamPlayer.BlazorHosted.Server.exe
-          '@ | Out-File -FilePath (Join-Path $out "run.bat") -Encoding ASCII -Force
-
-      - name: Package
-        shell: bash
-        run: |
-          mkdir -p dist/artifacts
-          NAME="TeslaCamPlayer-${{ needs.meta.outputs.version }}-${{ matrix.label }}"
-          if [ "${{ matrix.ext }}" = "zip" ]; then
-            (cd "dist/${{ matrix.rid }}" && 7z a -tzip "../artifacts/${NAME}.zip" . >/dev/null)
-          else
-            tar -czf "dist/artifacts/${NAME}.tar.gz" -C "dist/${{ matrix.rid }}" .
-          fi
-          ls -la dist/artifacts/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bin-${{ matrix.label }}
-          path: dist/artifacts/*
-          if-no-files-found: error
-          retention-days: 14
-
-  # --------------------------------------------------------------------------
-  # Aggregate every binary into a single GitHub Release. softprops/action
-  # creates the release if it doesn't exist yet (tag-push path) or updates
-  # the existing one (release-publish path).
+  # Publish the release notes as a GitHub Release, which the update check of the
+  # app reads. softprops/action creates the release if it doesn't exist yet
+  # (tag-push path) or updates the existing one (release-publish path).
   # --------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
-    needs: [meta, binaries, docker-manifest]
+    needs: [meta, docker-manifest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          pattern: bin-*
-          merge-multiple: true
-
-      - name: List collected artifacts
-        run: ls -la artifacts/
 
       - name: Extract release notes for this tag from RELEASE_NOTES.md
         id: notes
@@ -391,10 +224,6 @@ jobs:
 
           - \`docker.io/megabitus/teslacamplayer:${VERSION}\`
           - \`ghcr.io/${GHCR_OWNER}/teslacamplayer:${VERSION}\`
-
-          ### Self-contained binaries
-
-          Each archive bundles the .NET runtime; no separate install is required. You still need \`ffmpeg\` / \`ffprobe\` on \`PATH\` (and \`python3\` + \`Pillow\` if you use the HUD renderer).
           EOF
             echo "No matching section in RELEASE_NOTES.md — using default template."
             echo "have_custom=false" >> "$GITHUB_OUTPUT"
@@ -410,4 +239,3 @@ jobs:
           # Auto-generate "What's Changed" only when we don't have a curated body.
           generate_release_notes: ${{ steps.notes.outputs.have_custom != 'true' }}
           body_path: ${{ steps.notes.outputs.body_path }}
-          files: artifacts/*
