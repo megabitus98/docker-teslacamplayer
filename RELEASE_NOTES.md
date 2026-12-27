@@ -7,6 +7,14 @@ default template plus the auto-generated commit list.
 
 ---
 
+## v1.0.1
+
+One fix, for the first start after the update to 1.0. What is new in 1.0, with the map of all events and the player for the phone, is in [the notes of v1.0.0](https://github.com/megabitus98/docker-teslacamplayer/blob/main/RELEASE_NOTES.md#v100).
+
+- **The event list answers during the first start** — the first start reads the location of every event for the map. With thousands of events on a slow or busy disk, the event list could stay without an answer until that was done, in one case for about 9 minutes. Now it can be used all the time.
+
+If v1.0.0 has already finished its first start for you, nothing changes: the locations are stored and are not read again.
+
 ## v1.0.0
 
 The first 1.0: a map of all your events and a player made for the phone, on top of the rebuilt playback, the faster library and the many bug fixes of v0.7.0.
