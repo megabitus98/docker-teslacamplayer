@@ -7,6 +7,14 @@ default template plus the auto-generated commit list.
 
 ---
 
+## v1.0.2
+
+One fix for the minimap. What is new in 1.0, with the map of all events and the player for the phone, is in [the notes of v1.0.0](https://github.com/megabitus98/docker-teslacamplayer/blob/main/RELEASE_NOTES.md#v100).
+
+- **The minimap shows the route of the whole event** — the car sometimes starts its next one-minute file a few seconds late. The blue line ended there and went on only when the video reached the next file. Now it goes on through such a pause, in the player and in exports. Where recording or GPS is missing for longer there is a gap in the line, and the route after it is shown too.
+
+The route of an event is read again the first time you open it after the update. On hard disks its line can take some seconds to appear, once.
+
 ## v1.0.1
 
 One fix, for the first start after the update to 1.0. What is new in 1.0, with the map of all events and the player for the phone, is in [the notes of v1.0.0](https://github.com/megabitus98/docker-teslacamplayer/blob/main/RELEASE_NOTES.md#v100).

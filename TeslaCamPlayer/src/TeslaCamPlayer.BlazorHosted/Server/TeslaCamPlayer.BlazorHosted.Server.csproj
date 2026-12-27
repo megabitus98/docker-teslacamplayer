@@ -5,7 +5,7 @@
         <Nullable>warnings</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
         <!-- The newest release in RELEASE_NOTES.md, so that a self-built app reports later ones. The release build sets its own version. -->
-        <AssemblyVersion>1.0.1.0</AssemblyVersion>
+        <AssemblyVersion>1.0.2.0</AssemblyVersion>
         <RuntimeIdentifiers>win-x64;win-x86;linux-x64;linux-musl-x64;linux-arm;linux-musl-arm;linux-arm64;linux-musl-arm64</RuntimeIdentifiers>
     </PropertyGroup>
 
