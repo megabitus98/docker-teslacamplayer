@@ -124,7 +124,7 @@ test("mapStartup_waitsForRouteAndRetriesOnlyWhenExplicitlyRequested", () => {
     }), true);
 });
 
-test("routeAhead_includesRemainingCurrentSegmentWithoutCrossingBreak", () => {
+test("routeAhead_includesTheRestOfTheEventWithoutCrossingBreak", () => {
     const first = [
         { seconds: 0, latitude: 44, longitude: 26 },
         { seconds: 20, latitude: 44.1, longitude: 26.1 },
@@ -135,13 +135,15 @@ test("routeAhead_includesRemainingCurrentSegmentWithoutCrossingBreak", () => {
         { seconds: 60, latitude: 45.1, longitude: 27.1 }
     ];
 
-    const result = buildAheadGeoJson([first, disjoint], 5);
-    const coordinates = result.features[0].geometry.coordinates;
+    const lines = seconds => buildAheadGeoJson([first, disjoint], seconds).features
+        .flatMap(({ geometry }) => geometry.type === "LineString" ? [geometry.coordinates] : geometry.coordinates);
 
-    assert.equal(result.features.length, 1);
-    assert.equal(coordinates.at(-1)[0], 26.2);
-    assert.equal(coordinates.at(-1)[1], 44.2);
-    assert.ok(coordinates.every(([longitude]) => longitude < 27));
+    assert.deepEqual(lines(5).map(line => [line[0], line.at(-1)]), [
+        [[26, 44], [26.2, 44.2]],
+        [[27, 45], [27.1, 45.1]]
+    ]);
+    assert.deepEqual(lines(45).map(line => line[0]), [[27, 45]], "in the gap the route goes on after it");
+    assert.deepEqual(lines(60), []);
 });
 
 test("routeAhead_longRouteOnlySubmitsGeometryIntersectingViewport", () => {

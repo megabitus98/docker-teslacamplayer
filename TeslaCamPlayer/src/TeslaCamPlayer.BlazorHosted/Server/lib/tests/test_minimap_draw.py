@@ -125,6 +125,32 @@ class MinimapDrawTests(unittest.TestCase):
         )
         self.assertGreater(ahead_pixels, baseline_pixels)
 
+    def test_route_ahead_shows_the_rest_of_the_event_after_a_break(self):
+        route = {
+            "points": [
+                point(0, 44.4100, 26.1600, 0, True),
+                point(20, 44.4102, 26.1600, 0),
+                point(60, 44.4106, 26.1600, 0, True),
+                point(80, 44.4108, 26.1600, 0),
+            ]
+        }
+        renderer = MinimapRenderer(1280, 720, 30, route, [])
+        renderer.center_world = renderer.route[0].world
+
+        def ahead(elapsed_seconds):
+            return sorted(
+                edge.latest_seconds
+                for edge in renderer._visible_route_edge_indices(
+                    elapsed_seconds=elapsed_seconds,
+                    draw_size=renderer.diameter * 2,
+                    history_seconds=8,
+                )
+            )
+
+        self.assertEqual([20, 80], ahead(5))
+        self.assertEqual([80], ahead(30))
+        self.assertEqual([], ahead(80))
+
     def test_long_route_queries_only_edges_intersecting_visible_map(self):
         route = {
             "points": [

@@ -120,12 +120,10 @@ export function buildAheadGeoJson(routeSource = [], seconds = 0, viewport = null
     const index = Array.isArray(routeSource)
         ? buildRouteIndex(routeSource)
         : routeSource;
-    const segment = activeRouteSegment(index, seconds);
-    if (!segment) {
-        return { type: "FeatureCollection", features: [] };
-    }
-
-    const edges = visibleRouteEdges(index, segment, seconds, viewport);
+    // All of the event: after a gap the route goes on, there is only no line across it.
+    const edges = (index?.segments ?? [])
+        .filter(segment => segment.endSeconds > seconds)
+        .flatMap(segment => visibleRouteEdges(index, segment, seconds, viewport));
     const lines = stitchRouteEdges(edges);
     return {
         type: "FeatureCollection",

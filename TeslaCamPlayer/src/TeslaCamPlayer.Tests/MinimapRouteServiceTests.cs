@@ -64,12 +64,16 @@ public sealed class MinimapRouteServiceTests
         Assert.DoesNotContain(result.Points.Skip(1), point => point.BreakBefore);
     }
 
-    [Fact]
-    public async Task Route_ActualMultiSecondGap_ResetsHistory()
+    // A car that is busy saving starts the next file up to ten seconds late.
+    [Theory]
+    [InlineData(13, false)]
+    [InlineData(19.5, false)]
+    [InlineData(21, true)]
+    public async Task Route_PauseBetweenFiles_IsABreakOnlyWhenItIsLong(double secondStart, bool isBreak)
     {
         var start = DateTime.UtcNow;
         var first = CreateSegment(start, start.AddSeconds(10), "first-front.mp4");
-        var second = CreateSegment(start.AddSeconds(13), start.AddSeconds(20), "second-front.mp4");
+        var second = CreateSegment(start.AddSeconds(secondStart), start.AddSeconds(secondStart + 7), "second-front.mp4");
         var parser = new FakeSeiParserService
         {
             ["first-front.mp4"] = Telemetry(44.4000, 26.2000, 90, 2),
@@ -84,7 +88,7 @@ public sealed class MinimapRouteServiceTests
         var result = await CreateService(parser, timing)
             .BuildRouteAsync(CreateClip(first, second));
 
-        Assert.True(result.Points.First(point => point.Seconds >= 13).BreakBefore);
+        Assert.Equal(isBreak, result.Points.First(point => point.Seconds >= secondStart).BreakBefore);
     }
 
     [Fact]

@@ -15,7 +15,7 @@ namespace TeslaCamPlayer.BlazorHosted.Server.Services;
 public sealed class MinimapRouteStore
 {
     // Raise when the route algorithm or the file format changes; older files are then ignored.
-    private const string FormatVersion = "2";
+    private const string FormatVersion = "3";
 
     // A ten-minute drive takes ~50 KB, a parked event ~100 bytes. The oldest go first.
     public const int MaxRoutes = 4_000;

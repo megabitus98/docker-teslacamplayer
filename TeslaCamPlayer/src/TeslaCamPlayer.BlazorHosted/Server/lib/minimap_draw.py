@@ -53,7 +53,6 @@ class RoutePoint:
 
 @dataclass(frozen=True)
 class IndexedRouteEdge:
-    segment_index: int
     source_edge_index: int
     latest_seconds: float
     before_world: tuple[float, float]
@@ -964,10 +963,8 @@ class MinimapRenderer:
     def _build_route_edge_level(self, quantum: float) -> RouteEdgeLevel:
         cell_size = self.route_grid_cell_size
         unique_edges: dict[tuple[int, ...], IndexedRouteEdge] = {}
-        segment_index = 0
         for edge_index, (before, after) in enumerate(zip(self.route, self.route[1:])):
             if after.break_before:
-                segment_index += 1
                 continue
             before_x, before_y = before.world
             after_x = before_x + _wrapped_world_delta(after.world[0], before_x)
@@ -991,8 +988,7 @@ class MinimapRenderer:
                 max(before_world[0], after_world[0]),
                 max(before_world[1], after_world[1]),
             )
-            unique_edges[(segment_index, *first_key, *second_key)] = IndexedRouteEdge(
-                segment_index=segment_index,
+            unique_edges[(*first_key, *second_key)] = IndexedRouteEdge(
                 source_edge_index=edge_index,
                 latest_seconds=after.seconds,
                 before_world=before_world,
@@ -1031,13 +1027,6 @@ class MinimapRenderer:
     ) -> list[IndexedRouteEdge]:
         if self.center_world is None or len(self.route) < 2:
             return []
-        segment_start, segment_end = self._active_segment_indices(elapsed_seconds)
-        if segment_end - segment_start < 2:
-            return []
-        active_segment = max(
-            0,
-            bisect.bisect_right(self.route_segment_starts, segment_start) - 1,
-        )
         world_pixels = (
             256.0
             * (2 ** int(self.theme.get("virtualZoom", 15)))
@@ -1068,7 +1057,6 @@ class MinimapRenderer:
                 for edge_index in candidates
                 if self._route_edge_is_visible(
                     level.edges[edge_index],
-                    active_segment,
                     elapsed_seconds,
                     query_bounds,
                 )
@@ -1083,11 +1071,10 @@ class MinimapRenderer:
     @staticmethod
     def _route_edge_is_visible(
         edge: IndexedRouteEdge,
-        active_segment: int,
         elapsed_seconds: float,
         query_bounds: Sequence[tuple[float, float, float, float]],
     ) -> bool:
-        if edge.segment_index != active_segment or edge.latest_seconds <= elapsed_seconds:
+        if edge.latest_seconds <= elapsed_seconds:
             return False
         bounds = edge.bounds
         return any(
