@@ -24,6 +24,21 @@ internal sealed class SharedLoad<T>
         }
     }
 
+    /// <summary>
+    /// Changes what is in memory instead of loading it again. A load that is still running goes on, and is changed when
+    /// it is done: it may have read the old state or the new one, so the change has to fit both.
+    /// </summary>
+    public void Change(Func<T, T> change)
+    {
+        lock (_gate)
+        {
+            if (_current != null)
+                _current = ChangeAsync(_current);
+        }
+
+        async Task<T> ChangeAsync(Task<T> load) => change(await load);
+    }
+
     public void Invalidate()
     {
         lock (_gate)

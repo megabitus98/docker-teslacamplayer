@@ -436,17 +436,25 @@ public class SqliteClipIndexRepository : IClipIndexRepository
         var latitudeParam = command.Parameters.Add("$latitude", SqliteType.Real);
         var longitudeParam = command.Parameters.Add("$longitude", SqliteType.Real);
         var ticksParam = command.Parameters.Add("$ticks", SqliteType.Integer);
+        var saved = new Dictionary<string, StoredEvent>();
         foreach (var (directory, eventInfo) in events)
         {
+            var (latitude, longitude) = eventInfo.GetLocation();
+            var stored = saved[directory] = new(eventInfo.Reason ?? "", latitude, longitude, eventInfo.Timestamp.Ticks);
             directoryParam.Value = directory;
-            reasonParam.Value = eventInfo.Reason ?? "";
-            (latitudeParam.Value, longitudeParam.Value) = eventInfo.GetLocation();
-            ticksParam.Value = eventInfo.Timestamp.Ticks;
+            reasonParam.Value = stored.Reason;
+            latitudeParam.Value = stored.Latitude;
+            longitudeParam.Value = stored.Longitude;
+            ticksParam.Value = stored.Ticks;
             await command.ExecuteNonQueryAsync();
         }
 
         await transaction.CommitAsync();
-        _events.Invalidate();
+        // Not Invalidate: the first start saves in many steps, and reading the whole index again after each one can take
+        // longer than a step. Nobody would get an answer until the last one.
+        _events.Change(all => Array.ConvertAll(all, e => e.ClipType != ClipType.Recent && saved.TryGetValue(e.DirectoryPath, out var stored)
+            ? new IndexedEvent(e.EventPath, e.DirectoryPath, e.ClipType, e.SegmentTicks, stored)
+            : e));
     });
 
     public Task<bool> IsCompleteAsync()

@@ -150,6 +150,21 @@ public sealed class SqliteClipIndexRepositoryTests : IDisposable
         Assert.Equal(directories, (await _repository.GetDirectoriesWithoutReasonAsync()).Order());
     }
 
+    // The first start stores thousands of them in many steps. On a slow share, reading the whole index again after each one left the list without an answer.
+    [Fact]
+    public async Task SavingReasons_ChangesTheEventsInMemory_WithoutReadingAllFilesAgain()
+    {
+        var file = File("event", ClipType.Saved, Day);
+        await _repository.UpsertVideoFilesAsync([file]);
+        Assert.Equal(1, (await _repository.GetEventLocationsAsync()).WithoutLocation);
+        await ExecuteAsync("DELETE FROM video_files"); // whoever reads them again finds nothing
+
+        await _repository.SaveReasonsAsync([(Path.GetDirectoryName(file.FilePath), new Event { Reason = "user_interaction_honk", EstLat = "10.5", EstLon = "-20.25" })]);
+
+        var place = Assert.Single((await _repository.GetEventLocationsAsync(kinds: [EventKind.DashcamHonk])).Items);
+        Assert.Equal((10.5, -20.25), (place.Latitude, place.Longitude));
+    }
+
     // v0.7.0 stores the reasons only, and it does so again for someone who goes back to it.
     [Fact]
     public async Task AfterV070_TheReasonsStay_AndThePlacesAreReadOnce()
